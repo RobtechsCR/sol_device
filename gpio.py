@@ -305,6 +305,9 @@ CAMPOS_PS = (
 )
 contador_lock = threading.Lock()
 wiringpi = None
+VENTANA_VALIDACION_MS = 2000
+SEPARACION_PASAJEROS_MS = 500
+estado_lock = threading.Lock()
 
 
 _temporales_limpiados = False
@@ -405,179 +408,302 @@ def incrementar_contador(path, campos, normal, predio):
 		escribir_contadores(path, campos, valores)
 
 
-def getval_se():
-	
-	global val_se
-	global time_off_se
-	global time_on_se
-	global time_duracion_se
-	global pe_validada
-	global time_dif_val
-	time_off_se=datetime.datetime.now()
-	time_on_se=datetime.datetime.now()
-	while wiringpi.digitalRead(11) == 0 :
+def tiempo_ms():
+	return time.monotonic() * 1000
+
+
+def nuevo_estado_barra():
+	return {
+		"se_inicio": None,
+		"se_fin": None,
+		"ss_inicio": None,
+		"ss_fin": None,
+		"val_inicio": None,
+		"val_fin": None,
+		"val_activa": False,
+		"ultima_cuenta": None,
+	}
+
+
+estado_pe = nuevo_estado_barra()
+estado_ps = nuevo_estado_barra()
+
+
+def limpiar_pulsos(estado):
+	for clave in ("se_inicio", "se_fin", "ss_inicio", "ss_fin", "val_inicio", "val_fin"):
+		estado[clave] = None
+	estado["val_activa"] = False
+
+
+def paso_completo(estado):
+	return None not in (estado["se_inicio"], estado["se_fin"], estado["ss_inicio"], estado["ss_fin"])
+
+
+def fin_direccion(estado):
+	fines = [estado["se_fin"], estado["ss_fin"]]
+	fines = [valor for valor in fines if valor is not None]
+	if not fines:
+		return None
+	return max(fines)
+
+
+def inicio_direccion(estado):
+	if estado["se_inicio"] is None or estado["ss_inicio"] is None:
+		return None
+	return min(estado["se_inicio"], estado["ss_inicio"])
+
+
+def pulsos_se_cruzan(estado):
+	return estado["se_inicio"] < estado["ss_fin"] and estado["ss_inicio"] < estado["se_fin"]
+
+
+def direccion_de(estado):
+	if estado["se_inicio"] < estado["ss_inicio"] and estado["se_fin"] < estado["ss_fin"]:
+		return "entrada"
+	if estado["ss_inicio"] < estado["se_inicio"] and estado["ss_fin"] < estado["se_fin"]:
+		return "salida"
+	return None
+
+
+def validacion_en_ventana(estado):
+	if estado["val_inicio"] is None:
+		return False
+	inicio = inicio_direccion(estado)
+	fin = fin_direccion(estado)
+	if inicio is None or fin is None:
+		return False
+	if estado["val_inicio"] > fin + VENTANA_VALIDACION_MS:
+		return False
+	if estado["val_inicio"] < inicio - VENTANA_VALIDACION_MS:
+		return False
+	if estado["val_activa"]:
+		return True
+	if estado["val_fin"] is None:
+		return False
+	return estado["val_fin"] >= inicio - VENTANA_VALIDACION_MS
+
+
+def evaluar_paso(estado, umbral, momento):
+	if not paso_completo(estado):
+		return None
+	if not pulsos_se_cruzan(estado):
+		return "fantasma"
+	if estado["se_fin"] - estado["se_inicio"] <= umbral or estado["ss_fin"] - estado["ss_inicio"] <= umbral:
+		return "fantasma"
+	if direccion_de(estado) is None:
+		return "fantasma"
+	if not validacion_en_ventana(estado):
+		fin = fin_direccion(estado)
+		if fin is not None and momento - fin > VENTANA_VALIDACION_MS:
+			return "tardia"
+		return None
+	inicio = inicio_direccion(estado)
+	if estado["ultima_cuenta"] is not None and inicio - estado["ultima_cuenta"] < SEPARACION_PASAJEROS_MS:
+		return "fantasma"
+	return direccion_de(estado)
+
+
+def cerrar_decision(estado, decision, momento):
+	if decision in ("entrada", "salida"):
+		duracion = estado["se_fin"] - estado["se_inicio"] if decision == "entrada" else estado["ss_fin"] - estado["ss_inicio"]
+		estado["ultima_cuenta"] = momento
+		limpiar_pulsos(estado)
+		return decision, duracion
+	if decision == "tardia":
+		fin = fin_direccion(estado)
+		duracion = None if fin is None else momento - fin
+		limpiar_pulsos(estado)
+		return decision, duracion
+	if decision == "fantasma":
+		limpiar_pulsos(estado)
+		return decision, None
+	return None, None
+
+
+def registrar_evento(estado, sensor, flanco, momento, umbral):
+	if flanco == "sube" and sensor != "val":
+		fin = fin_direccion(estado)
+		aviso = None
+		duracion = None
+		if paso_completo(estado) and not validacion_en_ventana(estado):
+			if fin is not None and momento - fin > VENTANA_VALIDACION_MS:
+				aviso = "tardia"
+				duracion = momento - fin
+			limpiar_pulsos(estado)
+		elif fin is not None and momento - fin > VENTANA_VALIDACION_MS:
+			limpiar_pulsos(estado)
+		estado[sensor + "_inicio"] = momento
+		estado[sensor + "_fin"] = None
+		return aviso, duracion
+	if sensor == "val" and flanco == "sube":
+		fin = fin_direccion(estado)
+		aviso = None
+		duracion = None
+		if paso_completo(estado) and not validacion_en_ventana(estado) and fin is not None and momento - fin > VENTANA_VALIDACION_MS:
+			aviso = "tardia"
+			duracion = momento - fin
+			limpiar_pulsos(estado)
+		elif fin is not None and momento - fin > VENTANA_VALIDACION_MS and not paso_completo(estado):
+			limpiar_pulsos(estado)
+		estado["val_inicio"] = momento
+		estado["val_fin"] = None
+		estado["val_activa"] = True
+		decision = evaluar_paso(estado, umbral, momento)
+		if decision is None:
+			return aviso, duracion
+		return cerrar_decision(estado, decision, momento)
+	if sensor == "val" and flanco == "baja":
+		if estado["val_inicio"] is None and not estado["val_activa"]:
+			return None, None
+		estado["val_activa"] = False
+		estado["val_fin"] = momento
+	else:
+		if estado[sensor + "_inicio"] is None:
+			return None, None
+		estado[sensor + "_fin"] = momento
+	decision = evaluar_paso(estado, umbral, momento)
+	if decision is None:
+		return None, None
+	return cerrar_decision(estado, decision, momento)
+
+
+def evento_barra(estado, sensor, flanco, momento, umbral):
+	with estado_lock:
+		return registrar_evento(estado, sensor, flanco, momento, umbral)
+
+
+def publicar_marca(puerta, resultado):
+	decision, duracion = resultado
+	if decision is None or decision == "fantasma":
+		return
+	texto = "" if duracion is None else str(int(round(duracion)))
+	if decision == "tardia":
+		print("Signal Val tardia " + texto)
+		return
+	if puerta == "pe" and decision == "entrada":
+		incremeta_entrada_pe()
+		print("Pe Ent detectada duracion en ms: " + texto)
+	elif puerta == "pe" and decision == "salida":
+		incremeta_salidas_pe()
+		print("Pe Sal detectada duracion en ms: " + texto)
+	elif puerta == "ps" and decision == "entrada":
+		incremeta_entrada_ps()
+		print("Ps Ent detectada duracion en ms: " + texto)
+	elif puerta == "ps" and decision == "salida":
+		incremeta_salidas_ps()
+		print("Ps Sal detectada duracion en ms: " + texto)
+
+
+def leer_sensor(pin, estado, sensor, puerta, umbral, evento, al_ver, al_soltar):
+	while wiringpi.digitalRead(pin) == 0:
 		sleep(0.01)
-		val_se=0
-		
-	time_off_se=datetime.datetime.now()
-	while wiringpi.digitalRead(11) == 1 :
-		sleep(0.01)		
-		val_se=1
-	val_se=1
-	time_on_se=datetime.datetime.now()
-	val_se=1;
-	evt_entradaspe.set()
-	time_duracion_se=(time_on_se-time_off_se).total_seconds() * 1000
-	time_dif_val=(time_on_se-time_on_ss).total_seconds() * 1000
-	if (time_duracion_se>time_volumen_pe and time_off_se<time_off_ss and (time_dif_val<2000 or time_dif_val>-2000)and pe_validada == 1):	
-		pe_validada = 0
-		incremeta_entrada_pe()	
-		print("Pe Ent detectada duracion en ms: "+str(time_duracion_se))
-	if ((time_dif_val>=2000 or time_dif_val<=-2000)and pe_validada == 1): 
-		pe_validada = 0
-		print("Signal Val tardia "+str(time_dif_val))
-	threading.Timer(0.1,getval_se).start()
+	inicio = tiempo_ms()
+	al_ver()
+	publicar_marca(puerta, evento_barra(estado, sensor, "sube", inicio, umbral))
+	while wiringpi.digitalRead(pin) == 1:
+		sleep(0.01)
+	fin = tiempo_ms()
+	al_soltar()
+	publicar_marca(puerta, evento_barra(estado, sensor, "baja", fin, umbral))
+	if evento is not None:
+		evento.set()
+
+
+def vigilar_sensor(funcion, pin, estado, sensor, puerta, umbral, evento, al_ver, al_soltar):
+	try:
+		leer_sensor(pin, estado, sensor, puerta, umbral, evento, al_ver, al_soltar)
+	except Exception as error:
+		print("Error sensor", error)
+	threading.Timer(0.1, funcion).start()
+
+
+def getval_se():
+	global val_se
+
+	def al_ver():
+		global val_se
+		val_se = 1
+
+	def al_soltar():
+		global val_se
+		val_se = 1
+
+	vigilar_sensor(getval_se, 11, estado_pe, "se", "pe", time_volumen_pe, evt_entradaspe, al_ver, al_soltar)
+
 
 def getval_se_ps():
-	
 	global val_se_ps
-	global time_off_se_ps
-	global time_on_se_ps
-	global time_duracion_se_ps
-	global pe_validada_ps
-	time_off_se_ps=datetime.datetime.now()
-	time_on_se_ps=datetime.datetime.now()
-	while wiringpi.digitalRead(17) == 0 :
-		sleep(0.01)
-		val_se_ps=0
-		
-	time_off_se_ps=datetime.datetime.now()
-	while wiringpi.digitalRead(17) == 1 :
-		sleep(0.01)		
-		val_se_ps=1
-	val_se_ps=1
-	time_on_se_ps=datetime.datetime.now()
-	val_se_ps=1;
-	evt_entradasps.set()
-	time_duracion_se_ps=(time_on_se_ps-time_off_se_ps).total_seconds() * 1000
-	if (time_duracion_se_ps>time_volumen_ps and time_off_se_ps<time_off_ss_ps and time_on_se_ps>time_on_ss_ps and pe_validada_ps == 1):	
-		pe_validada_ps = 0
-		incremeta_entrada_ps()	
-		print("Ps Ent detectada duracion en ms: "+str(time_duracion_se_ps))
-	threading.Timer(0.1,getval_se_ps).start()
+
+	def al_ver():
+		global val_se_ps
+		val_se_ps = 1
+
+	def al_soltar():
+		global val_se_ps
+		val_se_ps = 1
+
+	vigilar_sensor(getval_se_ps, 17, estado_ps, "se", "ps", time_volumen_ps, evt_entradasps, al_ver, al_soltar)
 
 
 def getval_ss():
 	global val_ss
-	global time_off_ss
-	global time_on_ss
-	global time_duracion_ss
-	global pe_validada
-	global time_dif_val
-	time_off_ss=datetime.datetime.now()
-	time_on_ss=datetime.datetime.now()
-	while wiringpi.digitalRead(12) == 0 :
-		sleep(0.01)
-		val_ss=0	
-	time_off_ss=datetime.datetime.now()
-	while wiringpi.digitalRead(12) == 1 :
-		sleep(0.01)		
-		val_ss=1
-	time_on_ss=datetime.datetime.now()
-	val_ss=1;
-	evt_salidaspe.set()
-	time_duracion_ss=(time_on_ss-time_off_ss).total_seconds() * 1000
-	time_dif_val=(time_on_se-time_on_ss).total_seconds() * 1000
-	if (time_duracion_ss>time_volumen_pe and time_off_ss<time_off_se and time_on_se<time_on_ss and (time_dif_val<2000 or time_dif_val>-2000) and pe_validada == 1):
-		pe_validada = 0	
-		incremeta_salidas_pe()
-		print("Pe Sal detectada duracion en ms: "+str(time_duracion_ss))
-	if ((time_dif_val>=2000 or time_dif_val<=-2000)and pe_validada == 1): 
-		pe_validada = 0
-		print("Signal Val tardia "+str(time_dif_val))
-	threading.Timer(0.1,getval_ss).start()
+
+	def al_ver():
+		global val_ss
+		val_ss = 1
+
+	def al_soltar():
+		global val_ss
+		val_ss = 1
+
+	vigilar_sensor(getval_ss, 12, estado_pe, "ss", "pe", time_volumen_pe, evt_salidaspe, al_ver, al_soltar)
+
 
 def getval_ss_ps():
 	global val_ss_ps
-	global time_off_ss_ps
-	global time_on_ss_ps
-	global time_duracion_ss_ps
-	global pe_validada_ps
-	time_off_ss_ps=datetime.datetime.now()
-	time_on_ss_ps=datetime.datetime.now()
-	while wiringpi.digitalRead(19) == 0 :
-		sleep(0.01)
-		val_ss_ps=0	
-	time_off_ss_ps=datetime.datetime.now()
-	while wiringpi.digitalRead(19) == 1 :
-		sleep(0.01)		
-		val_ss_ps=1
-	time_on_ss_ps=datetime.datetime.now()
-	val_ss_ps=1;
-	evt_salidasps.set()
-	time_duracion_ss_ps=(time_on_ss_ps-time_off_ss_ps).total_seconds() * 1000
-	if (time_duracion_ss_ps>time_volumen_ps and time_off_ss_ps<time_off_se_ps and time_on_se_ps<time_on_ss_ps and pe_validada_ps == 1):
-		pe_validada_ps = 0	
-		incremeta_salidas_ps()
-		print("Ps Sal detectada duracion en ms: "+str(time_duracion_ss_ps))
-	threading.Timer(0.1,getval_ss_ps).start()
+
+	def al_ver():
+		global val_ss_ps
+		val_ss_ps = 1
+
+	def al_soltar():
+		global val_ss_ps
+		val_ss_ps = 1
+
+	vigilar_sensor(getval_ss_ps, 19, estado_ps, "ss", "ps", time_volumen_ps, evt_salidasps, al_ver, al_soltar)
 
 
 def getval_sv():
 	global pe_validada
 	global val_sv
-	global time_off_sv
-	global time_on_sv
-	global time_duracion_sv
-	time_off_sv=datetime.datetime.now()
-	
-	while wiringpi.digitalRead(14) == 0 :
-		sleep(0.01)		
-		val_sv=1
-		
-	time_off_sv=datetime.datetime.now()
-	pe_validada=1
-	while wiringpi.digitalRead(14) == 1 :
-		sleep(0.01)
-		time_on_sv=datetime.datetime.now()
-		time_duracion_sv=(time_on_sv-time_off_sv).total_seconds() * 1000
-		if (time_duracion_sv>10000):
-			
-			pe_validada=1		
-		val_sv=1
-	time_on_sv=datetime.datetime.now()
-	val_sv=1;
-	evt_validadorpe.set()
-	time_duracion_sv=(time_on_sv-time_off_sv).total_seconds() * 1000
-	threading.Timer(0.1,getval_sv).start()
+
+	def al_ver():
+		global pe_validada, val_sv
+		pe_validada = 1
+		val_sv = 1
+
+	def al_soltar():
+		global val_sv
+		val_sv = 1
+
+	vigilar_sensor(getval_sv, 14, estado_pe, "val", "pe", time_volumen_pe, evt_validadorpe, al_ver, al_soltar)
+
 
 def getval_sv_ps():
 	global pe_validada_ps
 	global val_sv_ps
-	global time_off_sv_ps
-	global time_on_sv_ps
-	global time_duracion_sv_ps
-	time_off_sv_ps=datetime.datetime.now()
-	pe_validada_ps=0
-	while wiringpi.digitalRead(20) == 0 :
-		sleep(0.01)		
-		val_sv_ps=1	
-	time_off_sv_ps=datetime.datetime.now()
-	pe_validada_ps=1
-	while wiringpi.digitalRead(20) == 1 :
-		sleep(0.01)
-		time_on_sv_ps=datetime.datetime.now()
-		time_duracion_sv_ps=(time_on_sv_ps-time_off_sv_ps).total_seconds() * 1000
-		if (time_duracion_sv_ps>30000):
-			
-			pe_validada_ps=1		
-		val_sv_ps=1
-	time_on_sv_ps=datetime.datetime.now()
-	pe_validada_ps=0
-	val_sv_ps=1;
-	evt_validadorps.set()
-	time_duracion_sv_ps=(time_on_sv_ps-time_off_sv_ps).total_seconds() * 1000
-	threading.Timer(0.1,getval_sv_ps).start()
+
+	def al_ver():
+		global pe_validada_ps, val_sv_ps
+		pe_validada_ps = 1
+		val_sv_ps = 1
+
+	def al_soltar():
+		global pe_validada_ps, val_sv_ps
+		pe_validada_ps = 0
+		val_sv_ps = 1
+
+	vigilar_sensor(getval_sv_ps, 20, estado_ps, "val", "ps", time_volumen_ps, evt_validadorps, al_ver, al_soltar)
 
 
 def getval_bloqueo_pe():
