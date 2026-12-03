@@ -101,13 +101,20 @@ class MonitorBarrasTest(unittest.TestCase):
 			pulsos(monitor, sensor, momento)
 		self.assertEqual(gpio.plan_revision(monitor, "pe", "900", momento, 0), [])
 
+	def test_los_rebotes_del_paso_no_avisan_falla(self):
+		momento = gpio.VENTANA_SENSOR_MS
+		monitor = gpio.nuevo_monitor(0)
+		pulsos(monitor, "se", momento, largo=10, cantidad=20)
+		pulsos(monitor, "ss", momento, largo=25, cantidad=20)
+		self.assertEqual(gpio.plan_revision(monitor, "pe", "900", momento, 0), [])
+
 	def test_quince_pulsos_rapidos_avisan_y_catorce_no(self):
 		momento = gpio.VENTANA_SENSOR_MS
 		pocos = gpio.nuevo_monitor(0)
-		pulsos(pocos, "se", momento, largo=10, cantidad=14)
+		pulsos(pocos, "se", momento, largo=50, cantidad=14)
 		self.assertEqual(gpio.plan_revision(pocos, "pe", "900", momento, 0), [])
 		muchos = gpio.nuevo_monitor(0)
-		pulsos(muchos, "se", momento, largo=10, cantidad=15)
+		pulsos(muchos, "se", momento, largo=50, cantidad=15)
 		avisos = gpio.plan_revision(muchos, "pe", "900", momento, 0)
 		self.assertEqual(len(avisos), 1)
 		self.assertIn("demasiado rapidas", avisos[0][0])
@@ -224,7 +231,9 @@ class MonitorBarrasTest(unittest.TestCase):
 		gpio.evento_barra(estado, "ss", "sube", 20, 180, "ps")
 		gpio.evento_barra(estado, "val", "sube", 40, 180, "ps")
 		gpio.evento_barra(estado, "se", "baja", 260, 180, "ps")
-		decision, _ = gpio.evento_barra(estado, "ss", "baja", 300, 180, "ps")
+		gpio.evento_barra(estado, "ss", "baja", 300, 180, "ps")
+		decision, _ = gpio.cerrar_si_listo(estado, 180, 300 + gpio.PUENTE_MS)
+		gpio.anotar_marca(gpio.monitores["ps"], decision)
 		self.assertEqual(decision, "salida")
 		self.assertEqual(gpio.monitores["ps"]["salidas"], 1)
 

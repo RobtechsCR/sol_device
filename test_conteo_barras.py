@@ -8,7 +8,9 @@ def entrada(estado, inicio, umbral=80, largo=120):
 	gpio.registrar_evento(estado, "ss", "sube", inicio + 20, umbral)
 	gpio.registrar_evento(estado, "val", "sube", inicio + 40, umbral)
 	gpio.registrar_evento(estado, "se", "baja", inicio + largo, umbral)
-	return gpio.registrar_evento(estado, "ss", "baja", inicio + largo + 40, umbral)
+	fin = inicio + largo + 40
+	gpio.registrar_evento(estado, "ss", "baja", fin, umbral)
+	return gpio.cerrar_si_listo(estado, umbral, fin + gpio.PUENTE_MS)
 
 
 def salida(estado, inicio, umbral=180, largo=260):
@@ -16,7 +18,9 @@ def salida(estado, inicio, umbral=180, largo=260):
 	gpio.registrar_evento(estado, "se", "sube", inicio + 20, umbral)
 	gpio.registrar_evento(estado, "val", "sube", inicio + 40, umbral)
 	gpio.registrar_evento(estado, "ss", "baja", inicio + largo, umbral)
-	return gpio.registrar_evento(estado, "se", "baja", inicio + largo + 40, umbral)
+	fin = inicio + largo + 40
+	gpio.registrar_evento(estado, "se", "baja", fin, umbral)
+	return gpio.cerrar_si_listo(estado, umbral, fin + gpio.PUENTE_MS)
 
 
 class ConteoBarrasTest(unittest.TestCase):
@@ -68,7 +72,8 @@ class ConteoBarrasTest(unittest.TestCase):
 		gpio.registrar_evento(estado, "val", "sube", 3, 80)
 		gpio.registrar_evento(estado, "se", "baja", 10, 80)
 		decision, _ = gpio.registrar_evento(estado, "ss", "baja", 12, 80)
-		self.assertEqual(decision, "fantasma")
+		self.assertIsNone(decision)
+		self.assertIsNone(gpio.cerrar_si_listo(estado, 80, 12 + gpio.PUENTE_MS)[0])
 		self.assertIsNone(estado["ultima_cuenta"])
 
 	def test_otra_marca_10_ms_despues_no_cuenta(self):
@@ -89,6 +94,27 @@ class ConteoBarrasTest(unittest.TestCase):
 		self.assertEqual(decision, "fantasma")
 		decision, _ = salida(estado, 1000, umbral=180, largo=260)
 		self.assertEqual(decision, "salida")
+
+	def test_los_pasos_y_las_manos_cuentan_una_sola_entrada(self):
+		estado = gpio.nuevo_estado_barra()
+		umbral = 80
+		gpio.registrar_evento(estado, "se", "sube", 0, umbral)
+		gpio.registrar_evento(estado, "se", "baja", 10, umbral)
+		gpio.registrar_evento(estado, "se", "sube", 50, umbral)
+		gpio.registrar_evento(estado, "ss", "sube", 55, umbral)
+		gpio.registrar_evento(estado, "val", "sube", 70, umbral)
+		gpio.registrar_evento(estado, "val", "baja", 85, umbral)
+		gpio.registrar_evento(estado, "val", "sube", 100, umbral)
+		gpio.registrar_evento(estado, "ss", "baja", 150, umbral)
+		gpio.registrar_evento(estado, "ss", "sube", 250, umbral)
+		gpio.registrar_evento(estado, "se", "baja", 250, umbral)
+		gpio.registrar_evento(estado, "val", "baja", 250, umbral)
+		gpio.registrar_evento(estado, "se", "sube", 260, umbral)
+		gpio.registrar_evento(estado, "se", "baja", 285, umbral)
+		gpio.registrar_evento(estado, "ss", "baja", 325, umbral)
+		decision, _ = gpio.cerrar_si_listo(estado, umbral, 325 + gpio.PUENTE_MS)
+		self.assertEqual(decision, "entrada")
+		self.assertIsNone(gpio.cerrar_si_listo(estado, umbral, 900)[0])
 
 	def test_sin_el_sensor_de_entrada_no_hay_salida(self):
 		estado = gpio.nuevo_estado_barra()

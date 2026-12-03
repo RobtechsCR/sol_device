@@ -308,6 +308,8 @@ contador_lock = threading.Lock()
 wiringpi = None
 VENTANA_VALIDACION_MS = 2000
 SEPARACION_PASAJEROS_MS = 500
+RUIDO_MS = 40
+PUENTE_MS = 200
 VENTANA_SENSOR_MS = 30 * 60 * 1000
 MIN_PULSOS_SANOS = 4
 MIN_RAPIDAS_VENTANA = 15
@@ -427,16 +429,11 @@ def tiempo_ms():
 
 
 def nuevo_estado_barra():
-	return {
-		"se_inicio": None,
-		"se_fin": None,
-		"ss_inicio": None,
-		"ss_fin": None,
-		"val_inicio": None,
-		"val_fin": None,
-		"val_activa": False,
-		"ultima_cuenta": None,
-	}
+	estado = {"val_activa": False, "ultima_cuenta": None}
+	for sensor in ("se", "ss", "val"):
+		for sufijo in ("inicio", "fin", "prev_inicio", "prev_fin", "reanudo", "fin_antes", "candidato"):
+			estado[sensor + "_" + sufijo] = None
+	return estado
 
 
 estado_pe = nuevo_estado_barra()
@@ -444,8 +441,9 @@ estado_ps = nuevo_estado_barra()
 
 
 def limpiar_pulsos(estado):
-	for clave in ("se_inicio", "se_fin", "ss_inicio", "ss_fin", "val_inicio", "val_fin"):
-		estado[clave] = None
+	for sensor in ("se", "ss", "val"):
+		for sufijo in ("inicio", "fin", "prev_inicio", "prev_fin", "reanudo", "fin_antes", "candidato"):
+			estado[sensor + "_" + sufijo] = None
 	estado["val_activa"] = False
 
 
@@ -520,7 +518,8 @@ def evaluar_paso(estado, umbral, momento):
 def cerrar_decision(estado, decision, momento):
 	if decision in ("entrada", "salida"):
 		duracion = estado["se_fin"] - estado["se_inicio"] if decision == "entrada" else estado["ss_fin"] - estado["ss_inicio"]
-		estado["ultima_cuenta"] = momento
+		fin = fin_direccion(estado)
+		estado["ultima_cuenta"] = momento if fin is None else fin
 		limpiar_pulsos(estado)
 		return decision, duracion
 	if decision == "tardia":
@@ -534,22 +533,70 @@ def cerrar_decision(estado, decision, momento):
 	return None, None
 
 
+def puente_abierto(estado, momento):
+	for sensor in ("se", "ss"):
+		if estado[sensor + "_candidato"] is not None:
+			return True
+		if estado[sensor + "_inicio"] is not None and estado[sensor + "_fin"] is None:
+			return True
+		fin = estado[sensor + "_fin"]
+		if fin is not None and momento - fin < PUENTE_MS:
+			return True
+	return False
+
+
+def cerrar_si_listo(estado, umbral, momento):
+	if puente_abierto(estado, momento):
+		return None, None
+	decision = evaluar_paso(estado, umbral, momento)
+	if decision is None:
+		return None, None
+	return cerrar_decision(estado, decision, momento)
+
+
+def continuar_pulso(estado, sensor, momento):
+	fin = estado[sensor + "_fin"]
+	if fin is None or momento - fin > PUENTE_MS:
+		return False
+	estado[sensor + "_fin_antes"] = fin
+	estado[sensor + "_fin"] = None
+	estado[sensor + "_reanudo"] = momento
+	estado[sensor + "_candidato"] = None
+	if sensor == "val":
+		estado["val_activa"] = True
+	return True
+
+
+def descartar_paso_viejo(estado, momento):
+	fin = fin_direccion(estado)
+	aviso = None
+	duracion = None
+	if paso_completo(estado) and not validacion_en_ventana(estado):
+		if fin is not None and momento - fin > VENTANA_VALIDACION_MS:
+			aviso = "tardia"
+			duracion = momento - fin
+		limpiar_pulsos(estado)
+	elif fin is not None and momento - fin > VENTANA_VALIDACION_MS:
+		limpiar_pulsos(estado)
+	return aviso, duracion
+
+
+def cerrar_o_descartar(estado, umbral, momento):
+	listo = cerrar_si_listo(estado, umbral, momento)
+	if listo[0] is not None:
+		return listo
+	return descartar_paso_viejo(estado, momento)
+
+
 def registrar_evento(estado, sensor, flanco, momento, umbral):
 	if flanco == "sube" and sensor != "val":
-		fin = fin_direccion(estado)
-		aviso = None
-		duracion = None
-		if paso_completo(estado) and not validacion_en_ventana(estado):
-			if fin is not None and momento - fin > VENTANA_VALIDACION_MS:
-				aviso = "tardia"
-				duracion = momento - fin
-			limpiar_pulsos(estado)
-		elif fin is not None and momento - fin > VENTANA_VALIDACION_MS:
-			limpiar_pulsos(estado)
-		estado[sensor + "_inicio"] = momento
-		estado[sensor + "_fin"] = None
-		return aviso, duracion
+		if continuar_pulso(estado, sensor, momento):
+			return None, None
+		estado[sensor + "_candidato"] = momento
+		return None, None
 	if sensor == "val" and flanco == "sube":
+		if continuar_pulso(estado, sensor, momento):
+			return None, None
 		fin = fin_direccion(estado)
 		aviso = None
 		duracion = None
@@ -559,26 +606,55 @@ def registrar_evento(estado, sensor, flanco, momento, umbral):
 			limpiar_pulsos(estado)
 		elif fin is not None and momento - fin > VENTANA_VALIDACION_MS and not paso_completo(estado):
 			limpiar_pulsos(estado)
+		estado["val_prev_inicio"] = estado["val_inicio"]
+		estado["val_prev_fin"] = estado["val_fin"]
 		estado["val_inicio"] = momento
 		estado["val_fin"] = None
 		estado["val_activa"] = True
-		decision = evaluar_paso(estado, umbral, momento)
-		if decision is None:
+		estado["val_reanudo"] = None
+		if aviso is not None:
 			return aviso, duracion
-		return cerrar_decision(estado, decision, momento)
-	if sensor == "val" and flanco == "baja":
+		return cerrar_si_listo(estado, umbral, momento)
+	if sensor != "val" and estado[sensor + "_candidato"] is not None and estado[sensor + "_reanudo"] is None:
+		inicio = estado[sensor + "_candidato"]
+		estado[sensor + "_candidato"] = None
+		if momento - inicio <= RUIDO_MS:
+			return None, None
+		aviso, duracion = cerrar_o_descartar(estado, umbral, momento)
+		estado[sensor + "_inicio"] = inicio
+		estado[sensor + "_fin"] = momento
+		decision = cerrar_si_listo(estado, umbral, momento)
+		if decision[0] is not None:
+			return decision
+		return aviso, duracion
+	if sensor == "val":
 		if estado["val_inicio"] is None and not estado["val_activa"]:
+			return None, None
+		reanudo = estado["val_reanudo"]
+		if reanudo is not None and momento - reanudo <= RUIDO_MS:
+			estado["val_fin"] = estado["val_fin_antes"]
+			estado["val_reanudo"] = None
+			estado["val_activa"] = False
+			return cerrar_si_listo(estado, umbral, momento)
+		if reanudo is None and estado["val_inicio"] is not None and momento - estado["val_inicio"] <= RUIDO_MS:
+			estado["val_inicio"] = estado["val_prev_inicio"]
+			estado["val_fin"] = estado["val_prev_fin"]
+			estado["val_activa"] = estado["val_inicio"] is not None and estado["val_fin"] is None
 			return None, None
 		estado["val_activa"] = False
 		estado["val_fin"] = momento
-	else:
-		if estado[sensor + "_inicio"] is None:
-			return None, None
-		estado[sensor + "_fin"] = momento
-	decision = evaluar_paso(estado, umbral, momento)
-	if decision is None:
+		estado["val_reanudo"] = None
+		return cerrar_si_listo(estado, umbral, momento)
+	reanudo = estado[sensor + "_reanudo"]
+	if reanudo is not None and momento - reanudo <= RUIDO_MS:
+		estado[sensor + "_fin"] = estado[sensor + "_fin_antes"]
+		estado[sensor + "_reanudo"] = None
+		return cerrar_si_listo(estado, umbral, momento)
+	if estado[sensor + "_inicio"] is None:
 		return None, None
-	return cerrar_decision(estado, decision, momento)
+	estado[sensor + "_fin"] = momento
+	estado[sensor + "_reanudo"] = None
+	return cerrar_si_listo(estado, umbral, momento)
 
 
 def nuevo_monitor(momento):
@@ -640,7 +716,7 @@ def observar_flanco(monitor, sensor, flanco, momento, umbral):
 	monitor["inicio_pulso"][sensor] = None
 	if inicio is None:
 		return
-	if momento - inicio <= umbral and sensor != "val":
+	if sensor != "val" and RUIDO_MS < momento - inicio <= umbral:
 		monitor["rapidas"].append(momento)
 		monitor["rapidas_total"] += 1
 	elif momento - inicio > umbral:
@@ -942,6 +1018,27 @@ def vigilar_barras():
 			print("Error monitor barras", error)
 
 
+def intentar_cierre(puerta, umbral, momento=None):
+	estado = estado_pe if puerta == "pe" else estado_ps
+	momento = tiempo_ms() if momento is None else momento
+	with estado_lock:
+		resultado = cerrar_si_listo(estado, umbral, momento)
+		if puerta in monitores:
+			anotar_marca(monitores[puerta], resultado[0])
+	publicar_marca(puerta, resultado)
+	return resultado
+
+
+def vigilar_cierres():
+	while True:
+		sleep(0.05)
+		try:
+			intentar_cierre("pe", time_volumen_pe)
+			intentar_cierre("ps", time_volumen_ps)
+		except Exception as error:
+			print("Error cierre barras", error)
+
+
 def evento_barra(estado, sensor, flanco, momento, umbral, puerta=None):
 	with estado_lock:
 		if puerta in monitores:
@@ -1207,6 +1304,7 @@ def iniciar():
 	val_ps_bloqueo=""
 	threading.Thread(target=getval_bloqueo_ps).start()
 	threading.Thread(target=vigilar_barras).start()
+	threading.Thread(target=vigilar_cierres).start()
 
 
 if __name__ == "__main__":
