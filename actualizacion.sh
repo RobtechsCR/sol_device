@@ -15,6 +15,7 @@ DESTINO="/home/orangepi/Documents"
 ARCHIVOS=(
 	gps.py
 	gpio.py
+	gpio.py.respaldo
 	sql.py
 	webservice.py
 	updater.py
