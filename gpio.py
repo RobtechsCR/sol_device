@@ -291,6 +291,7 @@ BASE_DIR = "/home/orangepi/Documents"
 ENTRADAS_PE = os.path.join(BASE_DIR, "data_barras_entradas_pe.txt")
 ENTRADAS_PS = os.path.join(BASE_DIR, "data_barras_entradas_ps.txt")
 PREDIO_FILE = os.path.join(BASE_DIR, "en_predio.txt")
+UNIDAD_FILE = os.path.join(BASE_DIR, "unidad_srv.txt")
 CAMPOS_PE = (
 	"GeneralEntradasPe",
 	"GeneralSalidasPe",
@@ -307,7 +308,20 @@ contador_lock = threading.Lock()
 wiringpi = None
 VENTANA_VALIDACION_MS = 2000
 SEPARACION_PASAJEROS_MS = 500
+VENTANA_SENSOR_MS = 30 * 60 * 1000
+MIN_PULSOS_SANOS = 4
+MIN_RAPIDAS_VENTANA = 15
+MIN_RAPIDAS_DIA = 40
+MIN_MARCAS_DESBALANCE = 20
+FACTOR_DESBALANCE = 3
+COOLDOWN_AVISO_MS = 6 * 60 * 60 * 1000
+REVISION_BARRAS_S = 60
+SENSORES_BARRA = ("se", "ss", "val")
+NOMBRE_PUERTA = {"pe": "entrada", "ps": "salida"}
+NOMBRE_SENSOR = {"se": "SE", "ss": "SS", "val": "VAL"}
+ZONA_CR = datetime.timezone(datetime.timedelta(hours=-6))
 estado_lock = threading.Lock()
+salida_invertida = False
 
 
 _temporales_limpiados = False
@@ -567,9 +581,376 @@ def registrar_evento(estado, sensor, flanco, momento, umbral):
 	return cerrar_decision(estado, decision, momento)
 
 
-def evento_barra(estado, sensor, flanco, momento, umbral):
+def nuevo_monitor(momento):
+	return {
+		"inicio": momento,
+		"nivel": {"se": 0, "ss": 0, "val": 0},
+		"inicio_pulso": {"se": None, "ss": None, "val": None},
+		"flancos": {"se": [], "ss": [], "val": []},
+		"sanas": {"se": [], "ss": [], "val": []},
+		"rapidas": [],
+		"rapidas_total": 0,
+		"entradas": 0,
+		"salidas": 0,
+		"ultimo_aviso": {},
+	}
+
+
+monitores = {
+	"pe": nuevo_monitor(0),
+	"ps": nuevo_monitor(0),
+}
+
+
+def ahora_cr():
+	return datetime.datetime.now(ZONA_CR)
+
+
+def leer_unidad(path=None):
+	path = path or UNIDAD_FILE
+	try:
+		with open(path, "r") as handle:
+			for line in handle:
+				texto = line.strip()
+				if texto:
+					return texto
+	except OSError:
+		return ""
+	return ""
+
+
+def recortar_hasta(lista, momento, ventana):
+	limite = momento - ventana
+	inicio = 0
+	total = len(lista)
+	while inicio < total and lista[inicio] < limite:
+		inicio += 1
+	if inicio:
+		del lista[:inicio]
+
+
+def observar_flanco(monitor, sensor, flanco, momento, umbral):
+	monitor["flancos"][sensor].append(momento)
+	if flanco == "sube":
+		monitor["nivel"][sensor] = 1
+		monitor["inicio_pulso"][sensor] = momento
+		return
+	monitor["nivel"][sensor] = 0
+	inicio = monitor["inicio_pulso"].get(sensor)
+	monitor["inicio_pulso"][sensor] = None
+	if inicio is None:
+		return
+	if momento - inicio <= umbral and sensor != "val":
+		monitor["rapidas"].append(momento)
+		monitor["rapidas_total"] += 1
+	elif momento - inicio > umbral:
+		monitor["sanas"][sensor].append(momento)
+
+
+def anotar_marca(monitor, decision):
+	if decision == "entrada":
+		monitor["entradas"] += 1
+	elif decision == "salida":
+		monitor["salidas"] += 1
+
+
+def puede_avisar(monitor, clave, momento):
+	ultimo = monitor["ultimo_aviso"].get(clave)
+	return ultimo is None or momento - ultimo >= COOLDOWN_AVISO_MS
+
+
+def marcar_aviso(monitor, clave, momento):
+	monitor["ultimo_aviso"][clave] = momento
+
+
+def reiniciar_marcas(monitor):
+	monitor["entradas"] = 0
+	monitor["salidas"] = 0
+	monitor["ultimo_aviso"].pop("balance", None)
+
+
+def sensor_para_conteo(puerta, sensor, invertida):
+	if puerta == "ps" and invertida and sensor in ("se", "ss"):
+		return "ss" if sensor == "se" else "se"
+	return sensor
+
+
+def desequilibrio(entradas, salidas, puerta):
+	total = entradas + salidas
+	if total < MIN_MARCAS_DESBALANCE:
+		return None
+	if puerta == "ps" and entradas >= salidas * FACTOR_DESBALANCE:
+		return "entradas"
+	if puerta == "pe" and salidas >= entradas * FACTOR_DESBALANCE:
+		return "salidas"
+	return None
+
+
+def mensaje_inicio(unidad, hora, invertida):
+	texto = "Bus %s: servicio gpio arranco %s" % (unidad or "sin unidad", hora)
+	if invertida:
+		texto += ". Puerta salida con señales invertidas"
+	return texto
+
+
+def mensaje_fijo(unidad, puerta, sensor, nivel):
+	otros = [NOMBRE_SENSOR[item] for item in SENSORES_BARRA if item != sensor]
+	return "Bus %s puerta %s: sensor %s fijo en %s por 30 min. %s y %s siguen activos." % (
+		unidad, NOMBRE_PUERTA[puerta], NOMBRE_SENSOR[sensor], nivel, otros[0], otros[1],
+	)
+
+
+def mensaje_rapidas(unidad, puerta, cantidad):
+	return "Bus %s puerta %s: %s señales demasiado rapidas. No entran como marca valida." % (
+		unidad, NOMBRE_PUERTA[puerta], cantidad,
+	)
+
+
+def mensaje_invertir(unidad, entradas, salidas):
+	return "Bus %s puerta salida: %s entradas y %s salidas. Se invierten las señales." % (
+		unidad, entradas, salidas,
+	)
+
+
+def mensaje_sigue_invertida(unidad, entradas, salidas):
+	return "Bus %s puerta salida invertida sigue desbalanceada: %s entradas y %s salidas." % (
+		unidad, entradas, salidas,
+	)
+
+
+def mensaje_entrada_desbalance(unidad, entradas, salidas):
+	return "Bus %s puerta entrada: %s entradas y %s salidas." % (unidad, entradas, salidas)
+
+
+def mensaje_salida_desbalance(unidad, entradas, salidas):
+	return "Bus %s puerta salida: %s entradas y %s salidas." % (unidad, entradas, salidas)
+
+
+def plan_revision(monitor, puerta, unidad, momento, estado):
+	pendientes = []
+	if momento - monitor["inicio"] >= VENTANA_SENSOR_MS:
+		activas = []
+		for sensor in SENSORES_BARRA:
+			recortar_hasta(monitor["sanas"][sensor], momento, VENTANA_SENSOR_MS)
+			recortar_hasta(monitor["flancos"][sensor], momento, VENTANA_SENSOR_MS)
+			if len(monitor["sanas"][sensor]) >= MIN_PULSOS_SANOS:
+				activas.append(sensor)
+		for sensor in SENSORES_BARRA:
+			clave = "fijo-" + sensor
+			atascado = len(activas) >= 2 and sensor not in activas and not monitor["flancos"][sensor]
+			if not atascado:
+				monitor["ultimo_aviso"].pop(clave, None)
+				continue
+			if not puede_avisar(monitor, clave, momento):
+				continue
+			marcar_aviso(monitor, clave, momento)
+			pendientes.append((mensaje_fijo(unidad, puerta, sensor, monitor["nivel"][sensor]), None))
+		recortar_hasta(monitor["rapidas"], momento, VENTANA_SENSOR_MS)
+		muchas = len(monitor["rapidas"]) >= MIN_RAPIDAS_VENTANA or monitor["rapidas_total"] >= MIN_RAPIDAS_DIA
+		if not muchas:
+			monitor["ultimo_aviso"].pop("rapidas", None)
+		elif puede_avisar(monitor, "rapidas", momento):
+			marcar_aviso(monitor, "rapidas", momento)
+			cantidad = max(len(monitor["rapidas"]), monitor["rapidas_total"])
+			pendientes.append((mensaje_rapidas(unidad, puerta, cantidad), None))
+	balance = desequilibrio(monitor["entradas"], monitor["salidas"], puerta)
+	if balance is None:
+		monitor["ultimo_aviso"].pop("balance", None)
+	elif puede_avisar(monitor, "balance", momento):
+		marcar_aviso(monitor, "balance", momento)
+		if puerta == "ps" and estado is None:
+			pendientes.append((mensaje_invertir(unidad, monitor["entradas"], monitor["salidas"]), "invertir"))
+		elif puerta == "ps" and estado != 1:
+			pendientes.append((mensaje_salida_desbalance(unidad, monitor["entradas"], monitor["salidas"]), None))
+		elif puerta == "ps":
+			pendientes.append((mensaje_sigue_invertida(unidad, monitor["entradas"], monitor["salidas"]), None))
+		else:
+			pendientes.append((mensaje_entrada_desbalance(unidad, monitor["entradas"], monitor["salidas"]), None))
+	return pendientes
+
+
+def config_sos():
+	config = dict(config_chatbot())
+	config["database"] = SOS_DB_NAME
+	return config
+
+
+def conectar_mysql(database, conectar=None, importar=None, config=None):
+	importar = importar or _import_original
+	if config is None:
+		config = config_chatbot()
+		config = dict(config)
+		config["database"] = database
+	if not config.get("user"):
+		raise RuntimeError("Falta el usuario de MySQL en " + SOS_DB_FILE)
+	if conectar is not None:
+		return conectar(config)
+	pymysql = importar("pymysql")
+	return pymysql.connect(
+		host=config["host"],
+		port=int(config["port"]),
+		user=config["user"],
+		password=config["password"],
+		database=config["database"],
+		connect_timeout=5,
+		read_timeout=8,
+		write_timeout=8,
+		autocommit=True,
+		charset="utf8mb4",
+	)
+
+
+def enviar_mensaje(mensaje, conectar=None, importar=None, config=None):
+	try:
+		if config is None:
+			config = config_chatbot()
+		conexion = conectar_mysql(CHATBOT_DB, conectar, importar, config)
+	except ImportError:
+		print(mensaje)
+		return False
+	except Exception as error:
+		print(mensaje)
+		print(error)
+		return False
+	try:
+		cursor = conexion.cursor()
+		cursor.execute(
+			"INSERT INTO mensajes_automaticos (Destino, Mensaje, Estado, Sistema) VALUES (%s, %s, %s, %s)",
+			(DESTINO_AVISO, mensaje, 0, SISTEMA_AVISO),
+		)
+		confirmar = getattr(conexion, "commit", None)
+		if confirmar:
+			confirmar()
+		cerrar = getattr(cursor, "close", None)
+		if cerrar:
+			cerrar()
+	finally:
+		conexion.close()
+	return True
+
+
+def leer_estado_inversion(unidad, conectar=None, importar=None, config=None):
+	config = config or config_sos()
+	conexion = conectar_mysql(SOS_DB_NAME, conectar, importar, config)
+	try:
+		cursor = conexion.cursor()
+		cursor.execute("SELECT Estado FROM busesinvertidos WHERE Bus = %s LIMIT 1", (unidad,))
+		fila = cursor.fetchone()
+		cerrar = getattr(cursor, "close", None)
+		if cerrar:
+			cerrar()
+	finally:
+		conexion.close()
+	if not fila:
+		return None
+	return int(fila[0])
+
+
+def insertar_inversion(unidad, conectar=None, importar=None, config=None):
+	config = config or config_sos()
+	conexion = conectar_mysql(SOS_DB_NAME, conectar, importar, config)
+	try:
+		cursor = conexion.cursor()
+		cursor.execute(
+			"INSERT INTO busesinvertidos (Bus, Estado) VALUES (%s, %s)",
+			(unidad, 1),
+		)
+		confirmar = getattr(conexion, "commit", None)
+		if confirmar:
+			confirmar()
+		cerrar = getattr(cursor, "close", None)
+		if cerrar:
+			cerrar()
+	finally:
+		conexion.close()
+
+
+def asegurar_inversion(unidad, consultar, insertar):
+	estado = consultar(unidad)
+	if estado is None:
+		insertar(unidad)
+		return "nueva"
+	if int(estado) == 1:
+		return "activa"
+	return "apagada"
+
+
+def actualizar_inversion(consultar=None):
+	global salida_invertida
+	unidad = leer_unidad()
+	if not unidad:
+		return salida_invertida
+	estado = (consultar or leer_estado_inversion)(unidad)
 	with estado_lock:
-		return registrar_evento(estado, sensor, flanco, momento, umbral)
+		salida_invertida = estado == 1
+	return salida_invertida
+
+
+def anunciar_inicio(enviar=None):
+	unidad = leer_unidad() or "sin unidad"
+	mensaje = mensaje_inicio(unidad, ahora_cr().strftime("%Y-%m-%d %H:%M"), salida_invertida)
+	print(mensaje)
+	(enviar or enviar_mensaje)(mensaje)
+	return mensaje
+
+
+def revisar_monitores(momento=None, enviar=None, consultar=None, insertar=None):
+	global salida_invertida
+	momento = tiempo_ms() if momento is None else momento
+	unidad = leer_unidad() or "sin unidad"
+	estado = 1 if salida_invertida else 0
+	if unidad != "sin unidad":
+		try:
+			estado = (consultar or leer_estado_inversion)(unidad)
+		except Exception as error:
+			print("No se pudo leer busesinvertidos", error)
+			estado = 1 if salida_invertida else 0
+		else:
+			with estado_lock:
+				salida_invertida = estado == 1
+	with estado_lock:
+		acciones = []
+		for puerta in ("pe", "ps"):
+			acciones.extend(plan_revision(monitores[puerta], puerta, unidad, momento, estado))
+	for mensaje, accion in acciones:
+		print(mensaje)
+		(enviar or enviar_mensaje)(mensaje)
+		if accion != "invertir" or unidad == "sin unidad":
+			continue
+		try:
+			resultado = asegurar_inversion(
+				unidad,
+				consultar or leer_estado_inversion,
+				insertar or insertar_inversion,
+			)
+		except Exception as error:
+			print("No se pudo guardar busesinvertidos", error)
+			continue
+		if resultado == "nueva":
+			with estado_lock:
+				salida_invertida = True
+				reiniciar_marcas(monitores["ps"])
+	return acciones
+
+
+def vigilar_barras():
+	while True:
+		sleep(REVISION_BARRAS_S)
+		try:
+			revisar_monitores()
+		except Exception as error:
+			print("Error monitor barras", error)
+
+
+def evento_barra(estado, sensor, flanco, momento, umbral, puerta=None):
+	with estado_lock:
+		if puerta in monitores:
+			observar_flanco(monitores[puerta], sensor, flanco, momento, umbral)
+		cuenta = sensor_para_conteo(puerta, sensor, salida_invertida)
+		resultado = registrar_evento(estado, cuenta, flanco, momento, umbral)
+		if puerta in monitores:
+			anotar_marca(monitores[puerta], resultado[0])
+		return resultado
 
 
 def publicar_marca(puerta, resultado):
@@ -599,12 +980,12 @@ def leer_sensor(pin, estado, sensor, puerta, umbral, evento, al_ver, al_soltar):
 		sleep(0.01)
 	inicio = tiempo_ms()
 	al_ver()
-	publicar_marca(puerta, evento_barra(estado, sensor, "sube", inicio, umbral))
+	publicar_marca(puerta, evento_barra(estado, sensor, "sube", inicio, umbral, puerta))
 	while wiringpi.digitalRead(pin) == 1:
 		sleep(0.01)
 	fin = tiempo_ms()
 	al_soltar()
-	publicar_marca(puerta, evento_barra(estado, sensor, "baja", fin, umbral))
+	publicar_marca(puerta, evento_barra(estado, sensor, "baja", fin, umbral, puerta))
 	if evento is not None:
 		evento.set()
 
@@ -785,6 +1166,17 @@ def iniciar():
 	wiringpi.pinMode(11, GPIO.INPUT)
 	wiringpi.pinMode(12, GPIO.INPUT)
 	wiringpi.pinMode(14, GPIO.INPUT)
+	ahora = tiempo_ms()
+	monitores["pe"] = nuevo_monitor(ahora)
+	monitores["ps"] = nuevo_monitor(ahora)
+	try:
+		actualizar_inversion()
+	except Exception as error:
+		print("No se pudo leer busesinvertidos", error)
+	try:
+		anunciar_inicio()
+	except Exception as error:
+		print("No se pudo avisar el arranque", error)
 	global evt_entradaspe, evt_salidaspe, evt_validadorpe, evt_bloqueope
 	global evt_entradasps, evt_salidasps, evt_validadorps, evt_bloqueops
 	global val_se, val_ss, val_sv, val_pe_bloqueo
@@ -814,6 +1206,7 @@ def iniciar():
 	evt_bloqueops=threading.Event()
 	val_ps_bloqueo=""
 	threading.Thread(target=getval_bloqueo_ps).start()
+	threading.Thread(target=vigilar_barras).start()
 
 
 if __name__ == "__main__":
