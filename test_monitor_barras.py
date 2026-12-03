@@ -51,13 +51,16 @@ class MonitorBarrasTest(unittest.TestCase):
 	def setUp(self):
 		self.invertida = gpio.salida_invertida
 		self.unidad = gpio.UNIDAD_FILE
+		self.hora = gpio.hora_costa_rica
 		gpio.salida_invertida = False
+		gpio.hora_costa_rica = lambda: 12
 		gpio.monitores["pe"] = gpio.nuevo_monitor(0)
 		gpio.monitores["ps"] = gpio.nuevo_monitor(0)
 
 	def tearDown(self):
 		gpio.salida_invertida = self.invertida
 		gpio.UNIDAD_FILE = self.unidad
+		gpio.hora_costa_rica = self.hora
 
 	def test_un_sensor_fijo_en_cero_avisa_si_los_otros_trabajan(self):
 		monitor, momento = monitor_con_dos_activos("val")
@@ -72,18 +75,20 @@ class MonitorBarrasTest(unittest.TestCase):
 		avisos = gpio.plan_revision(monitor, "ps", "900", momento, 0)
 		self.assertIn("sensor SS fijo en 1", avisos[0][0])
 
-	def test_el_aviso_no_se_repite_hasta_que_el_sensor_vuelve(self):
+	def test_cada_tipo_de_reporte_sale_una_vez_por_hora(self):
 		monitor, momento = monitor_con_dos_activos("val")
 		self.assertEqual(len(gpio.plan_revision(monitor, "pe", "900", momento, 0)), 1)
-		self.assertEqual(gpio.plan_revision(monitor, "pe", "900", momento + 1000, 0), [])
-		gpio.observar_flanco(monitor, "val", "sube", momento + 2000, 80)
-		gpio.observar_flanco(monitor, "val", "baja", momento + 2200, 80)
-		gpio.plan_revision(monitor, "pe", "900", momento + 3000, 0)
+		siguiente = momento + 30 * 60 * 1000
+		for sensor in ("se", "ss"):
+			pulsos(monitor, sensor, siguiente)
 		monitor["flancos"]["val"] = []
 		monitor["sanas"]["val"] = []
-		otro = momento + gpio.VENTANA_SENSOR_MS + 4000
+		self.assertEqual(gpio.plan_revision(monitor, "pe", "900", siguiente, 0), [])
+		otro = momento + gpio.COOLDOWN_AVISO_MS
 		for sensor in ("se", "ss"):
 			pulsos(monitor, sensor, otro)
+		monitor["flancos"]["val"] = []
+		monitor["sanas"]["val"] = []
 		avisos = gpio.plan_revision(monitor, "pe", "900", otro, 0)
 		self.assertEqual(len(avisos), 1)
 		self.assertIn("sensor VAL fijo en 0", avisos[0][0])
@@ -147,17 +152,21 @@ class MonitorBarrasTest(unittest.TestCase):
 		self.assertIsNone(avisos[0][1])
 		self.assertNotIn("Se invierten", avisos[0][0])
 
-	def test_la_puerta_de_entrada_solo_avisa_si_salen_muchos_mas(self):
+	def test_la_puerta_de_entrada_avisa_si_la_diferencia_pasa_de_quince(self):
 		normal = gpio.nuevo_monitor(0)
-		normal["entradas"] = 30
-		normal["salidas"] = 2
+		normal["entradas"] = 40
+		normal["salidas"] = 10
 		self.assertEqual(gpio.plan_revision(normal, "pe", "900", 1000, None), [])
-		invertida = gpio.nuevo_monitor(0)
-		invertida["entradas"] = 2
-		invertida["salidas"] = 30
-		avisos = gpio.plan_revision(invertida, "pe", "900", 1000, None)
+		justo = gpio.nuevo_monitor(0)
+		justo["entradas"] = 20
+		justo["salidas"] = 35
+		self.assertEqual(gpio.plan_revision(justo, "pe", "900", 1000, None), [])
+		aviso = gpio.nuevo_monitor(0)
+		aviso["entradas"] = 14
+		aviso["salidas"] = 30
+		avisos = gpio.plan_revision(aviso, "pe", "900", 1000, None)
 		self.assertIsNone(avisos[0][1])
-		self.assertIn("puerta entrada: 2 entradas y 30 salidas", avisos[0][0])
+		self.assertIn("puerta entrada: 14 entradas y 30 salidas", avisos[0][0])
 
 	def test_el_estado_cero_no_inserta_de_nuevo(self):
 		llamadas = []
@@ -236,6 +245,48 @@ class MonitorBarrasTest(unittest.TestCase):
 		gpio.anotar_marca(gpio.monitores["ps"], decision)
 		self.assertEqual(decision, "salida")
 		self.assertEqual(gpio.monitores["ps"]["salidas"], 1)
+
+	def test_de_noche_no_hay_alertas_y_la_salida_si_se_invierte(self):
+		gpio.hora_costa_rica = lambda: 22
+		directorio = tempfile.mkdtemp()
+		ruta = os.path.join(directorio, "unidad_srv.txt")
+		with open(ruta, "w") as handle:
+			handle.write("900\n")
+		gpio.UNIDAD_FILE = ruta
+		gpio.monitores["ps"]["entradas"] = 30
+		gpio.monitores["ps"]["salidas"] = 2
+		monitor, momento = monitor_con_dos_activos("val")
+		gpio.monitores["pe"] = monitor
+		enviados = []
+		insertados = []
+		gpio.revisar_monitores(
+			momento=momento,
+			enviar=enviados.append,
+			consultar=lambda unidad: None,
+			insertar=insertados.append,
+		)
+		self.assertEqual(enviados, [])
+		self.assertEqual(insertados, ["900"])
+		self.assertTrue(gpio.salida_invertida)
+
+	def test_a_las_siete_de_la_manana_vuelve_el_aviso(self):
+		monitor, momento = monitor_con_dos_activos("val")
+		gpio.hora_costa_rica = lambda: 6
+		self.assertEqual(gpio.plan_revision(monitor, "pe", "900", momento, 0), [])
+		gpio.hora_costa_rica = lambda: 7
+		self.assertEqual(len(gpio.plan_revision(monitor, "pe", "900", momento, 0)), 1)
+
+	def test_el_arranque_avisa_de_noche(self):
+		gpio.hora_costa_rica = lambda: 23
+		directorio = tempfile.mkdtemp()
+		ruta = os.path.join(directorio, "unidad_srv.txt")
+		with open(ruta, "w") as handle:
+			handle.write("900\n")
+		gpio.UNIDAD_FILE = ruta
+		enviados = []
+		texto = gpio.anunciar_inicio(enviar=enviados.append)
+		self.assertIn("servicio gpio arranco", texto)
+		self.assertEqual(enviados, [texto])
 
 	def test_la_puerta_de_entrada_no_cambia_de_lado(self):
 		self.assertEqual(gpio.sensor_para_conteo("pe", "se", True), "se")

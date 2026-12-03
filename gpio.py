@@ -316,7 +316,8 @@ MIN_RAPIDAS_VENTANA = 15
 MIN_RAPIDAS_DIA = 40
 MIN_MARCAS_DESBALANCE = 20
 FACTOR_DESBALANCE = 3
-COOLDOWN_AVISO_MS = 6 * 60 * 60 * 1000
+DIFERENCIA_ENTRADA = 15
+COOLDOWN_AVISO_MS = 60 * 60 * 1000
 REVISION_BARRAS_S = 60
 SENSORES_BARRA = ("se", "ss", "val")
 NOMBRE_PUERTA = {"pe": "entrada", "ps": "salida"}
@@ -682,6 +683,16 @@ def ahora_cr():
 	return datetime.datetime.now(ZONA_CR)
 
 
+def hora_costa_rica():
+	return ahora_cr().hour
+
+
+def en_silencio(hora=None):
+	if hora is None:
+		hora = hora_costa_rica()
+	return hora >= 19 or hora < 7
+
+
 def leer_unidad(path=None):
 	path = path or UNIDAD_FILE
 	try:
@@ -742,7 +753,6 @@ def marcar_aviso(monitor, clave, momento):
 def reiniciar_marcas(monitor):
 	monitor["entradas"] = 0
 	monitor["salidas"] = 0
-	monitor["ultimo_aviso"].pop("balance", None)
 
 
 def sensor_para_conteo(puerta, sensor, invertida):
@@ -752,13 +762,15 @@ def sensor_para_conteo(puerta, sensor, invertida):
 
 
 def desequilibrio(entradas, salidas, puerta):
+	if puerta == "pe":
+		if salidas - entradas > DIFERENCIA_ENTRADA:
+			return "salidas"
+		return None
 	total = entradas + salidas
 	if total < MIN_MARCAS_DESBALANCE:
 		return None
 	if puerta == "ps" and entradas >= salidas * FACTOR_DESBALANCE:
 		return "entradas"
-	if puerta == "pe" and salidas >= entradas * FACTOR_DESBALANCE:
-		return "salidas"
 	return None
 
 
@@ -803,6 +815,7 @@ def mensaje_salida_desbalance(unidad, entradas, salidas):
 
 
 def plan_revision(monitor, puerta, unidad, momento, estado):
+	silencio = en_silencio()
 	pendientes = []
 	if momento - monitor["inicio"] >= VENTANA_SENSOR_MS:
 		activas = []
@@ -814,34 +827,33 @@ def plan_revision(monitor, puerta, unidad, momento, estado):
 		for sensor in SENSORES_BARRA:
 			clave = "fijo-" + sensor
 			atascado = len(activas) >= 2 and sensor not in activas and not monitor["flancos"][sensor]
-			if not atascado:
-				monitor["ultimo_aviso"].pop(clave, None)
-				continue
-			if not puede_avisar(monitor, clave, momento):
+			if not atascado or silencio or not puede_avisar(monitor, clave, momento):
 				continue
 			marcar_aviso(monitor, clave, momento)
 			pendientes.append((mensaje_fijo(unidad, puerta, sensor, monitor["nivel"][sensor]), None))
 		recortar_hasta(monitor["rapidas"], momento, VENTANA_SENSOR_MS)
 		muchas = len(monitor["rapidas"]) >= MIN_RAPIDAS_VENTANA or monitor["rapidas_total"] >= MIN_RAPIDAS_DIA
-		if not muchas:
-			monitor["ultimo_aviso"].pop("rapidas", None)
-		elif puede_avisar(monitor, "rapidas", momento):
+		if muchas and not silencio and puede_avisar(monitor, "rapidas", momento):
 			marcar_aviso(monitor, "rapidas", momento)
 			cantidad = max(len(monitor["rapidas"]), monitor["rapidas_total"])
 			pendientes.append((mensaje_rapidas(unidad, puerta, cantidad), None))
 	balance = desequilibrio(monitor["entradas"], monitor["salidas"], puerta)
 	if balance is None:
-		monitor["ultimo_aviso"].pop("balance", None)
-	elif puede_avisar(monitor, "balance", momento):
-		marcar_aviso(monitor, "balance", momento)
-		if puerta == "ps" and estado is None:
-			pendientes.append((mensaje_invertir(unidad, monitor["entradas"], monitor["salidas"]), "invertir"))
-		elif puerta == "ps" and estado != 1:
-			pendientes.append((mensaje_salida_desbalance(unidad, monitor["entradas"], monitor["salidas"]), None))
-		elif puerta == "ps":
-			pendientes.append((mensaje_sigue_invertida(unidad, monitor["entradas"], monitor["salidas"]), None))
-		else:
-			pendientes.append((mensaje_entrada_desbalance(unidad, monitor["entradas"], monitor["salidas"]), None))
+		return pendientes
+	if puerta == "ps" and estado is None and silencio:
+		pendientes.append((None, "invertir"))
+		return pendientes
+	if silencio or not puede_avisar(monitor, "balance", momento):
+		return pendientes
+	marcar_aviso(monitor, "balance", momento)
+	if puerta == "ps" and estado is None:
+		pendientes.append((mensaje_invertir(unidad, monitor["entradas"], monitor["salidas"]), "invertir"))
+	elif puerta == "ps" and estado != 1:
+		pendientes.append((mensaje_salida_desbalance(unidad, monitor["entradas"], monitor["salidas"]), None))
+	elif puerta == "ps":
+		pendientes.append((mensaje_sigue_invertida(unidad, monitor["entradas"], monitor["salidas"]), None))
+	else:
+		pendientes.append((mensaje_entrada_desbalance(unidad, monitor["entradas"], monitor["salidas"]), None))
 	return pendientes
 
 
@@ -989,8 +1001,9 @@ def revisar_monitores(momento=None, enviar=None, consultar=None, insertar=None):
 		for puerta in ("pe", "ps"):
 			acciones.extend(plan_revision(monitores[puerta], puerta, unidad, momento, estado))
 	for mensaje, accion in acciones:
-		print(mensaje)
-		(enviar or enviar_mensaje)(mensaje)
+		if mensaje:
+			print(mensaje)
+			(enviar or enviar_mensaje)(mensaje)
 		if accion != "invertir" or unidad == "sin unidad":
 			continue
 		try:
