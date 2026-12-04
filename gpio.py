@@ -273,6 +273,7 @@ def activar_gancho():
 activar_gancho()
 
 import datetime
+import sqlite3
 
 import threading
 from time import sleep
@@ -288,6 +289,7 @@ pe_validada=0
 global pe_validada_ps
 pe_validada_ps=0
 BASE_DIR = "/home/orangepi/Documents"
+DB_PATH = os.path.join(BASE_DIR, "backup.db")
 ENTRADAS_PE = os.path.join(BASE_DIR, "data_barras_entradas_pe.txt")
 ENTRADAS_PS = os.path.join(BASE_DIR, "data_barras_entradas_ps.txt")
 PREDIO_FILE = os.path.join(BASE_DIR, "en_predio.txt")
@@ -304,6 +306,33 @@ CAMPOS_PS = (
 	"GeneralEntradasPs_Predio",
 	"GeneralSalidasPs_Predio",
 )
+CAMPOS_CONTADOR = (
+	"GeneralEntradasPe",
+	"GeneralSalidasPe",
+	"GeneralEntradasPs",
+	"GeneralSalidasPs",
+	"GeneralEntradasPe_Predio",
+	"GeneralSalidasPe_Predio",
+	"GeneralEntradasPs_Predio",
+	"GeneralSalidasPs_Predio",
+)
+CREATE_CONTADORES = """
+CREATE TABLE IF NOT EXISTS contadores (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	GeneralEntradasPe INTEGER NOT NULL DEFAULT 0,
+	GeneralSalidasPe INTEGER NOT NULL DEFAULT 0,
+	GeneralEntradasPs INTEGER NOT NULL DEFAULT 0,
+	GeneralSalidasPs INTEGER NOT NULL DEFAULT 0,
+	GeneralEntradasPe_Predio INTEGER NOT NULL DEFAULT 0,
+	GeneralSalidasPe_Predio INTEGER NOT NULL DEFAULT 0,
+	GeneralEntradasPs_Predio INTEGER NOT NULL DEFAULT 0,
+	GeneralSalidasPs_Predio INTEGER NOT NULL DEFAULT 0
+)
+"""
+PINES_BARRA = {
+	"pe": {"se": 11, "ss": 12, "val": 14},
+	"ps": {"se": 17, "ss": 19, "val": 20},
+}
 contador_lock = threading.Lock()
 wiringpi = None
 VENTANA_VALIDACION_MS = 2000
@@ -412,17 +441,72 @@ def leer_contadores(path, campos):
 	return valores
 
 
-def escribir_contadores(path, campos, valores):
-	body = "".join(campo + ": " + str(int(valores[campo])) + "$$" for campo in campos)
-	atomic_write(path, body)
+def conectar_contadores():
+	os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+	con = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
+	con.execute("PRAGMA journal_mode=WAL")
+	return con
 
 
-def incrementar_contador(path, campos, normal, predio):
+def valores_txt_contadores():
+	valores = {}
+	valores.update(leer_contadores(ENTRADAS_PE, CAMPOS_PE))
+	valores.update(leer_contadores(ENTRADAS_PS, CAMPOS_PS))
+	return valores
+
+
+def asegurar_fila_contadores(con):
+	con.execute(CREATE_CONTADORES)
+	fila = con.execute("SELECT id FROM contadores WHERE id = 1").fetchone()
+	if fila:
+		return False
+	valores = valores_txt_contadores()
+	columnas = ", ".join(CAMPOS_CONTADOR)
+	marcas = ", ".join(["?"] * len(CAMPOS_CONTADOR))
+	con.execute(
+		"INSERT INTO contadores (id, " + columnas + ") VALUES (1, " + marcas + ")",
+		tuple(int(valores[campo]) for campo in CAMPOS_CONTADOR),
+	)
+	return True
+
+
+def preparar_contadores():
+	con = conectar_contadores()
+	try:
+		con.execute("BEGIN IMMEDIATE")
+		asegurar_fila_contadores(con)
+		con.execute("COMMIT")
+	except Exception:
+		try:
+			con.execute("ROLLBACK")
+		except sqlite3.Error:
+			pass
+		raise
+	finally:
+		con.close()
+
+
+def incrementar_contador(normal, predio):
+	campo = predio if en_predio() else normal
+	if campo not in CAMPOS_CONTADOR:
+		raise ValueError(campo)
 	with contador_lock:
-		valores = leer_contadores(path, campos)
-		campo = predio if en_predio() else normal
-		valores[campo] = int(valores.get(campo, 0)) + 1
-		escribir_contadores(path, campos, valores)
+		con = conectar_contadores()
+		try:
+			con.execute("BEGIN IMMEDIATE")
+			asegurar_fila_contadores(con)
+			con.execute(
+				"UPDATE contadores SET " + campo + " = " + campo + " + 1 WHERE id = 1"
+			)
+			con.execute("COMMIT")
+		except Exception:
+			try:
+				con.execute("ROLLBACK")
+			except sqlite3.Error:
+				pass
+			raise
+		finally:
+			con.close()
 
 
 def tiempo_ms():
@@ -670,6 +754,11 @@ def nuevo_monitor(momento):
 		"entradas": 0,
 		"salidas": 0,
 		"ultimo_aviso": {},
+		"paso_abierto": False,
+		"paso_vistos": set(),
+		"paso_ultimo": None,
+		"paso_sano": False,
+		"pasos": [],
 	}
 
 
@@ -716,8 +805,33 @@ def recortar_hasta(lista, momento, ventana):
 		del lista[:inicio]
 
 
+def cerrar_paso_hasta(monitor, momento):
+	if not monitor.get("paso_abierto"):
+		return
+	ultimo = monitor.get("paso_ultimo")
+	if ultimo is None or momento - ultimo <= PUENTE_MS:
+		return
+	for sensor in monitor.get("paso_vistos", ()):
+		if monitor["nivel"].get(sensor) == 1:
+			return
+	if monitor.get("paso_sano") and monitor.get("paso_vistos"):
+		monitor.setdefault("pasos", []).append((ultimo, frozenset(monitor["paso_vistos"])))
+	monitor["paso_abierto"] = False
+	monitor["paso_vistos"] = set()
+	monitor["paso_sano"] = False
+	monitor["paso_ultimo"] = None
+
+
 def observar_flanco(monitor, sensor, flanco, momento, umbral):
+	cerrar_paso_hasta(monitor, momento)
 	monitor["flancos"][sensor].append(momento)
+	if not monitor.get("paso_abierto"):
+		monitor["paso_abierto"] = True
+		monitor["paso_vistos"] = set()
+		monitor["paso_sano"] = False
+	monitor["paso_vistos"].add(sensor)
+	if monitor.get("paso_ultimo") is None or momento >= monitor["paso_ultimo"]:
+		monitor["paso_ultimo"] = momento
 	if flanco == "sube":
 		monitor["nivel"][sensor] = 1
 		monitor["inicio_pulso"][sensor] = momento
@@ -732,6 +846,7 @@ def observar_flanco(monitor, sensor, flanco, momento, umbral):
 		monitor["rapidas_total"] += 1
 	elif momento - inicio > umbral:
 		monitor["sanas"][sensor].append(momento)
+		monitor["paso_sano"] = True
 
 
 def anotar_marca(monitor, decision):
@@ -781,10 +896,20 @@ def mensaje_inicio(unidad, hora, invertida):
 	return texto
 
 
-def mensaje_fijo(unidad, puerta, sensor, nivel):
-	otros = [NOMBRE_SENSOR[item] for item in SENSORES_BARRA if item != sensor]
-	return "Bus %s puerta %s: sensor %s fijo en %s por 30 min. %s y %s siguen activos." % (
-		unidad, NOMBRE_PUERTA[puerta], NOMBRE_SENSOR[sensor], nivel, otros[0], otros[1],
+def texto_detectaron(sensores):
+	nombres = [NOMBRE_SENSOR[sensor] for sensor in sensores]
+	if len(nombres) == 1:
+		return nombres[0] + " sí detecta el paso"
+	return " y ".join(nombres) + " sí detectan el paso"
+
+
+def mensaje_fijo(unidad, puerta, sensor, nivel, detectaron):
+	return "Bus %s puerta %s: hay paso de personas y el sensor %s permanece en %s. %s." % (
+		unidad,
+		NOMBRE_PUERTA[puerta],
+		NOMBRE_SENSOR[sensor],
+		nivel,
+		texto_detectaron(detectaron),
 	)
 
 
@@ -814,23 +939,62 @@ def mensaje_salida_desbalance(unidad, entradas, salidas):
 	return "Bus %s puerta salida: %s entradas y %s salidas." % (unidad, entradas, salidas)
 
 
-def plan_revision(monitor, puerta, unidad, momento, estado):
+def recortar_pasos(monitor, momento):
+	limite = momento - VENTANA_SENSOR_MS
+	monitor["pasos"] = [paso for paso in monitor.get("pasos", []) if paso[0] >= limite]
+
+
+def patron_pasos(pasos):
+	if len(pasos) < MIN_PULSOS_SANOS:
+		return None
+	primero = pasos[0][1]
+	if not primero or len(primero) >= len(SENSORES_BARRA):
+		return None
+	for paso in pasos:
+		if paso[1] != primero:
+			return None
+	return primero
+
+
+def nivel_sensor(monitor, sensor, niveles):
+	if niveles and sensor in niveles and niveles[sensor] is not None:
+		return int(niveles[sensor])
+	return int(monitor["nivel"].get(sensor, 0))
+
+
+def leer_niveles_barra(puerta):
+	if wiringpi is None:
+		return None
+	try:
+		return {
+			sensor: 1 if wiringpi.digitalRead(pin) else 0
+			for sensor, pin in PINES_BARRA[puerta].items()
+		}
+	except Exception:
+		return None
+
+
+def plan_revision(monitor, puerta, unidad, momento, estado, niveles=None):
 	silencio = en_silencio()
 	pendientes = []
 	if momento - monitor["inicio"] >= VENTANA_SENSOR_MS:
-		activas = []
+		cerrar_paso_hasta(monitor, momento)
+		recortar_pasos(monitor, momento)
 		for sensor in SENSORES_BARRA:
 			recortar_hasta(monitor["sanas"][sensor], momento, VENTANA_SENSOR_MS)
 			recortar_hasta(monitor["flancos"][sensor], momento, VENTANA_SENSOR_MS)
-			if len(monitor["sanas"][sensor]) >= MIN_PULSOS_SANOS:
-				activas.append(sensor)
-		for sensor in SENSORES_BARRA:
-			clave = "fijo-" + sensor
-			atascado = len(activas) >= 2 and sensor not in activas and not monitor["flancos"][sensor]
-			if not atascado or silencio or not puede_avisar(monitor, clave, momento):
-				continue
-			marcar_aviso(monitor, clave, momento)
-			pendientes.append((mensaje_fijo(unidad, puerta, sensor, monitor["nivel"][sensor]), None))
+		patron = patron_pasos(monitor.get("pasos", []))
+		if patron is not None:
+			detectaron = [sensor for sensor in SENSORES_BARRA if sensor in patron]
+			for sensor in SENSORES_BARRA:
+				if sensor in patron:
+					continue
+				clave = "fijo-" + sensor
+				if silencio or not puede_avisar(monitor, clave, momento):
+					continue
+				marcar_aviso(monitor, clave, momento)
+				nivel = nivel_sensor(monitor, sensor, niveles)
+				pendientes.append((mensaje_fijo(unidad, puerta, sensor, nivel, detectaron), None))
 		recortar_hasta(monitor["rapidas"], momento, VENTANA_SENSOR_MS)
 		muchas = len(monitor["rapidas"]) >= MIN_RAPIDAS_VENTANA or monitor["rapidas_total"] >= MIN_RAPIDAS_DIA
 		if muchas and not silencio and puede_avisar(monitor, "rapidas", momento):
@@ -999,7 +1163,9 @@ def revisar_monitores(momento=None, enviar=None, consultar=None, insertar=None):
 	with estado_lock:
 		acciones = []
 		for puerta in ("pe", "ps"):
-			acciones.extend(plan_revision(monitores[puerta], puerta, unidad, momento, estado))
+			acciones.extend(plan_revision(
+				monitores[puerta], puerta, unidad, momento, estado, leer_niveles_barra(puerta),
+			))
 	for mensaje, accion in acciones:
 		if mensaje:
 			print(mensaje)
@@ -1251,20 +1417,24 @@ def getval_bloqueo_ps():
 
 
 def incremeta_entrada_pe():
-	incrementar_contador(ENTRADAS_PE, CAMPOS_PE, "GeneralEntradasPe", "GeneralEntradasPe_Predio")
+	incrementar_contador("GeneralEntradasPe", "GeneralEntradasPe_Predio")
 
 def incremeta_entrada_ps():
-	incrementar_contador(ENTRADAS_PS, CAMPOS_PS, "GeneralEntradasPs", "GeneralEntradasPs_Predio")
+	incrementar_contador("GeneralEntradasPs", "GeneralEntradasPs_Predio")
 
 
 def incremeta_salidas_pe():
-	incrementar_contador(ENTRADAS_PE, CAMPOS_PE, "GeneralSalidasPe", "GeneralSalidasPe_Predio")
+	incrementar_contador("GeneralSalidasPe", "GeneralSalidasPe_Predio")
 
 def incremeta_salidas_ps():
-	incrementar_contador(ENTRADAS_PS, CAMPOS_PS, "GeneralSalidasPs", "GeneralSalidasPs_Predio")
+	incrementar_contador("GeneralSalidasPs", "GeneralSalidasPs_Predio")
 
 
 def iniciar():
+	try:
+		preparar_contadores()
+	except Exception as error:
+		print("No se pudieron preparar los contadores", error)
 	global wiringpi
 	import wiringpi as modulo
 	from wiringpi import GPIO
