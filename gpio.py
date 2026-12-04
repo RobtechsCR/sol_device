@@ -448,10 +448,37 @@ def conectar_contadores():
 	return con
 
 
+def leer_contadores_para_importar(path, campos):
+	try:
+		with open(path, "r") as handle:
+			filedata = handle.read()
+	except FileNotFoundError:
+		return {campo: 0 for campo in campos}
+	if not filedata.strip():
+		return {campo: 0 for campo in campos}
+	valores = {}
+	for campo in campos:
+		label = campo + ": "
+		try:
+			start = filedata.index(label) + len(label)
+			end = filedata.index("$$", start)
+			valores[campo] = int(filedata[start:end].strip())
+		except (ValueError, IndexError):
+			valores[campo] = None
+	for campo in campos:
+		if campo.endswith("_Predio"):
+			if valores[campo] is None:
+				valores[campo] = 0
+			continue
+		if valores[campo] is None:
+			raise ValueError("contador ilegible " + path)
+	return valores
+
+
 def valores_txt_contadores():
 	valores = {}
-	valores.update(leer_contadores(ENTRADAS_PE, CAMPOS_PE))
-	valores.update(leer_contadores(ENTRADAS_PS, CAMPOS_PS))
+	valores.update(leer_contadores_para_importar(ENTRADAS_PE, CAMPOS_PE))
+	valores.update(leer_contadores_para_importar(ENTRADAS_PS, CAMPOS_PS))
 	return valores
 
 

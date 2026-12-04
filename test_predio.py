@@ -211,6 +211,31 @@ class PredioTest(unittest.TestCase):
 		with open(gpio.ENTRADAS_PE, "r") as handle:
 			self.assertIn("GeneralEntradasPe: 0$$", handle.read())
 
+	def test_un_txt_ilegible_no_se_copia_como_cero(self):
+		self.escribir(gpio.ENTRADAS_PE, "archivo danado")
+		self.escribir(
+			gpio.ENTRADAS_PS,
+			"GeneralEntradasPs: 6$$GeneralSalidasPs: 1$$GeneralEntradasPs_Predio: 3$$GeneralSalidasPs_Predio: 9$$",
+		)
+		with self.assertRaises(ValueError):
+			gpio.incremeta_entrada_pe()
+		self.assertIsNone(webservice.leer_contadores_db())
+		self.assertEqual(webservice.get_entradas_ps(), 6)
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 9$$GeneralSalidasPe: 3$$")
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 10)
+		self.assertEqual(webservice.get_entradas_ps(), 6)
+		self.assertEqual(sql.get_entradas_ps(), 6)
+
+	def test_una_base_danada_no_tumba_la_lectura_del_txt(self):
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 4$$GeneralSalidasPe: 2$$")
+		with open(gpio.DB_PATH, "w") as handle:
+			handle.write("esto no es sqlite")
+		with self.assertRaises(sqlite3.DatabaseError):
+			gpio.preparar_contadores()
+		self.assertEqual(webservice.get_entradas_pe(), 4)
+		self.assertEqual(sql.get_entradas_pe(), 4)
+
 	def test_sin_txt_la_primera_marca_queda_en_uno(self):
 		gpio.incremeta_salidas_ps()
 		self.assertEqual(webservice.get_salidas_ps(), 1)
