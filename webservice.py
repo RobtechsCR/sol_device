@@ -274,6 +274,7 @@ activar_gancho()
 
 import datetime
 import os
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -290,6 +291,17 @@ FECHA_FILE = os.path.join(BASE_DIR, "fecha_srv.txt")
 UNIDAD_FILE = os.path.join(BASE_DIR, "unidad_srv.txt")
 ENTRADAS_PE = os.path.join(BASE_DIR, "data_barras_entradas_pe.txt")
 ENTRADAS_PS = os.path.join(BASE_DIR, "data_barras_entradas_ps.txt")
+DB_PATH = os.path.join(BASE_DIR, "backup.db")
+CAMPOS_CONTADOR = (
+	"GeneralEntradasPe",
+	"GeneralSalidasPe",
+	"GeneralEntradasPs",
+	"GeneralSalidasPs",
+	"GeneralEntradasPe_Predio",
+	"GeneralSalidasPe_Predio",
+	"GeneralEntradasPs_Predio",
+	"GeneralSalidasPs_Predio",
+)
 PREDIO_FILE = os.path.join(BASE_DIR, "en_predio.txt")
 DB_CONFIG_FILE = os.path.join(BASE_DIR, "sos_db.txt")
 WSDL = "http://45.32.7.136:8080/WebServiceSOLV3-3/SolSrv?wsdl"
@@ -459,36 +471,68 @@ def read_marked(path, label):
 		return 0
 
 
+def leer_contadores_db():
+	if not os.path.isfile(DB_PATH):
+		return None
+	try:
+		con = sqlite3.connect(DB_PATH, timeout=10)
+	except sqlite3.Error:
+		return None
+	try:
+		existe = con.execute(
+			"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'contadores'"
+		).fetchone()
+		if not existe:
+			return None
+		fila = con.execute(
+			"SELECT " + ", ".join(CAMPOS_CONTADOR) + " FROM contadores WHERE id = 1"
+		).fetchone()
+		if not fila:
+			return None
+		return {campo: int(fila[indice]) for indice, campo in enumerate(CAMPOS_CONTADOR)}
+	except sqlite3.Error:
+		return None
+	finally:
+		con.close()
+
+
+def leer_contador(campo, path, label):
+	valores = leer_contadores_db()
+	if valores is not None and campo in valores:
+		return valores[campo]
+	return read_marked(path, label)
+
+
 def get_salidas_pe():
-	return read_marked(ENTRADAS_PE, "GeneralSalidasPe: ")
+	return leer_contador("GeneralSalidasPe", ENTRADAS_PE, "GeneralSalidasPe: ")
 
 
 def get_salidas_ps():
-	return read_marked(ENTRADAS_PS, "GeneralSalidasPs: ")
+	return leer_contador("GeneralSalidasPs", ENTRADAS_PS, "GeneralSalidasPs: ")
 
 
 def get_entradas_pe():
-	return read_marked(ENTRADAS_PE, "GeneralEntradasPe: ")
+	return leer_contador("GeneralEntradasPe", ENTRADAS_PE, "GeneralEntradasPe: ")
 
 
 def get_entradas_ps():
-	return read_marked(ENTRADAS_PS, "GeneralEntradasPs: ")
+	return leer_contador("GeneralEntradasPs", ENTRADAS_PS, "GeneralEntradasPs: ")
 
 
 def get_entradas_pe_predio():
-	return read_marked(ENTRADAS_PE, "GeneralEntradasPe_Predio: ")
+	return leer_contador("GeneralEntradasPe_Predio", ENTRADAS_PE, "GeneralEntradasPe_Predio: ")
 
 
 def get_salidas_pe_predio():
-	return read_marked(ENTRADAS_PE, "GeneralSalidasPe_Predio: ")
+	return leer_contador("GeneralSalidasPe_Predio", ENTRADAS_PE, "GeneralSalidasPe_Predio: ")
 
 
 def get_entradas_ps_predio():
-	return read_marked(ENTRADAS_PS, "GeneralEntradasPs_Predio: ")
+	return leer_contador("GeneralEntradasPs_Predio", ENTRADAS_PS, "GeneralEntradasPs_Predio: ")
 
 
 def get_salidas_ps_predio():
-	return read_marked(ENTRADAS_PS, "GeneralSalidasPs_Predio: ")
+	return leer_contador("GeneralSalidasPs_Predio", ENTRADAS_PS, "GeneralSalidasPs_Predio: ")
 
 
 def parse_db_config(text):

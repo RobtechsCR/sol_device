@@ -13,10 +13,10 @@ class PredioTest(unittest.TestCase):
 		self.directory = tempfile.mkdtemp()
 		self.original = {}
 		for module, names in (
-			(gpio, ("ENTRADAS_PE", "ENTRADAS_PS", "PREDIO_FILE")),
+			(gpio, ("ENTRADAS_PE", "ENTRADAS_PS", "PREDIO_FILE", "DB_PATH")),
 			(webservice, (
 				"ENTRADAS_PE", "ENTRADAS_PS", "PREDIO_FILE", "GPS_FILE", "KM_FILE",
-				"DEVICE_ID_PATH", "DB_CONFIG_FILE",
+				"DEVICE_ID_PATH", "DB_CONFIG_FILE", "DB_PATH",
 			)),
 			(sql, (
 				"BASE_DIR", "DB_PATH", "ENTRADAS_PE", "ENTRADAS_PS", "GPS_FILE",
@@ -28,15 +28,17 @@ class PredioTest(unittest.TestCase):
 		gpio.ENTRADAS_PE = os.path.join(self.directory, "pe.txt")
 		gpio.ENTRADAS_PS = os.path.join(self.directory, "ps.txt")
 		gpio.PREDIO_FILE = os.path.join(self.directory, "en_predio.txt")
+		gpio.DB_PATH = os.path.join(self.directory, "backup.db")
 		webservice.ENTRADAS_PE = gpio.ENTRADAS_PE
 		webservice.ENTRADAS_PS = gpio.ENTRADAS_PS
 		webservice.PREDIO_FILE = gpio.PREDIO_FILE
+		webservice.DB_PATH = gpio.DB_PATH
 		webservice.GPS_FILE = os.path.join(self.directory, "gps.txt")
 		webservice.KM_FILE = os.path.join(self.directory, "km.txt")
 		webservice.DEVICE_ID_PATH = os.path.join(self.directory, "device_id.txt")
 		webservice.DB_CONFIG_FILE = os.path.join(self.directory, "sos_db.txt")
 		sql.BASE_DIR = self.directory
-		sql.DB_PATH = os.path.join(self.directory, "backup.db")
+		sql.DB_PATH = gpio.DB_PATH
 		sql.ENTRADAS_PE = gpio.ENTRADAS_PE
 		sql.ENTRADAS_PS = gpio.ENTRADAS_PS
 		sql.GPS_FILE = webservice.GPS_FILE
@@ -103,7 +105,8 @@ class PredioTest(unittest.TestCase):
 		self.assertEqual(webservice.get_salidas_pe(), 2)
 		self.assertEqual(webservice.get_entradas_pe_predio(), 0)
 		self.assertEqual(webservice.get_salidas_pe_predio(), 0)
-		self.assertIn("GeneralEntradasPe: 5$$", texto)
+		self.assertIn("GeneralEntradasPe: 4$$", texto)
+		self.assertNotIn("GeneralEntradasPe: 5$$", texto)
 
 	def test_en_predio_cuenta_aparte_y_conserva_el_anterior(self):
 		self.escribir(gpio.PREDIO_FILE, "1\n")
@@ -187,6 +190,71 @@ class PredioTest(unittest.TestCase):
 		).fetchone()
 		con.close()
 		self.assertEqual(fila, (4, 8, 9))
+
+	def test_la_base_conserva_el_total_aunque_el_txt_quede_viejo(self):
+		self.escribir(
+			gpio.ENTRADAS_PE,
+			"GeneralEntradasPe: 4$$GeneralSalidasPe: 2$$GeneralEntradasPe_Predio: 8$$GeneralSalidasPe_Predio: 7$$",
+		)
+		self.escribir(
+			gpio.ENTRADAS_PS,
+			"GeneralEntradasPs: 6$$GeneralSalidasPs: 1$$GeneralEntradasPs_Predio: 3$$GeneralSalidasPs_Predio: 9$$",
+		)
+		gpio.incremeta_entrada_pe()
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 0$$GeneralSalidasPe: 0$$")
+		self.assertEqual(webservice.get_entradas_pe(), 5)
+		self.assertEqual(webservice.get_salidas_pe(), 2)
+		self.assertEqual(webservice.get_entradas_ps(), 6)
+		self.assertEqual(webservice.get_salidas_ps_predio(), 9)
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 6)
+		with open(gpio.ENTRADAS_PE, "r") as handle:
+			self.assertIn("GeneralEntradasPe: 0$$", handle.read())
+
+	def test_un_txt_ilegible_no_se_copia_como_cero(self):
+		self.escribir(gpio.ENTRADAS_PE, "archivo danado")
+		self.escribir(
+			gpio.ENTRADAS_PS,
+			"GeneralEntradasPs: 6$$GeneralSalidasPs: 1$$GeneralEntradasPs_Predio: 3$$GeneralSalidasPs_Predio: 9$$",
+		)
+		with self.assertRaises(ValueError):
+			gpio.incremeta_entrada_pe()
+		self.assertIsNone(webservice.leer_contadores_db())
+		self.assertEqual(webservice.get_entradas_ps(), 6)
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 9$$GeneralSalidasPe: 3$$")
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 10)
+		self.assertEqual(webservice.get_entradas_ps(), 6)
+		self.assertEqual(sql.get_entradas_ps(), 6)
+
+	def test_una_base_danada_no_tumba_la_lectura_del_txt(self):
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 4$$GeneralSalidasPe: 2$$")
+		with open(gpio.DB_PATH, "w") as handle:
+			handle.write("esto no es sqlite")
+		with self.assertRaises(sqlite3.DatabaseError):
+			gpio.preparar_contadores()
+		self.assertEqual(webservice.get_entradas_pe(), 4)
+		self.assertEqual(sql.get_entradas_pe(), 4)
+
+	def test_sin_txt_la_primera_marca_queda_en_uno(self):
+		gpio.incremeta_salidas_ps()
+		self.assertEqual(webservice.get_salidas_ps(), 1)
+		self.assertEqual(webservice.get_entradas_ps(), 0)
+		self.assertFalse(os.path.exists(gpio.ENTRADAS_PS))
+
+	def test_el_respaldo_lee_la_base_cuando_la_fila_existe(self):
+		self.escribir(sql.DEVICE_ID_PATH, "abc12345")
+		self.escribir(sql.GPS_FILE, "Latitud:9.93,Longitud: -84.08,Velocidad: 0")
+		self.escribir(sql.SERVER_STATUS, "estado True")
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 4$$GeneralSalidasPe: 2$$")
+		gpio.incremeta_entrada_pe()
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 0$$GeneralSalidasPe: 0$$")
+		sql.init_db()
+		sql.save_data_sql()
+		con = sqlite3.connect(sql.DB_PATH)
+		fila = con.execute("SELECT GeneralEntradasPe, GeneralSalidasPe FROM monitoreo").fetchone()
+		con.close()
+		self.assertEqual(fila, (5, 2))
 
 
 if __name__ == "__main__":
