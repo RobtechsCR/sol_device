@@ -211,21 +211,37 @@ class PredioTest(unittest.TestCase):
 		with open(gpio.ENTRADAS_PE, "r") as handle:
 			self.assertIn("GeneralEntradasPe: 0$$", handle.read())
 
-	def test_un_txt_ilegible_no_se_copia_como_cero(self):
-		self.escribir(gpio.ENTRADAS_PE, "archivo danado")
+	def test_un_txt_ilegible_no_anula_la_puerta(self):
+		basura = bytes([0xB5, 0xC4, 0x05, 0x8C, 0x10, 0x20, 0x96, 0x3D, 0x24, 0x00, 0xFF])
+		with open(gpio.ENTRADAS_PE, "wb") as handle:
+			handle.write(basura)
 		self.escribir(
 			gpio.ENTRADAS_PS,
 			"GeneralEntradasPs: 6$$GeneralSalidasPs: 1$$GeneralEntradasPs_Predio: 3$$GeneralSalidasPs_Predio: 9$$",
 		)
-		with self.assertRaises(ValueError):
-			gpio.incremeta_entrada_pe()
-		self.assertIsNone(webservice.leer_contadores_db())
-		self.assertEqual(webservice.get_entradas_ps(), 6)
-		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 9$$GeneralSalidasPe: 3$$")
 		gpio.incremeta_entrada_pe()
-		self.assertEqual(webservice.get_entradas_pe(), 10)
+		self.assertEqual(webservice.get_entradas_pe(), 1)
+		self.assertEqual(webservice.get_salidas_pe(), 0)
 		self.assertEqual(webservice.get_entradas_ps(), 6)
+		self.assertEqual(webservice.get_salidas_ps_predio(), 9)
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 2)
 		self.assertEqual(sql.get_entradas_ps(), 6)
+		with open(gpio.ENTRADAS_PE + ".corrupto", "rb") as handle:
+			self.assertEqual(handle.read(), basura)
+		self.assertFalse(os.path.exists(gpio.ENTRADAS_PE))
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 100$$GeneralSalidasPe: 100$$")
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 3)
+		self.assertEqual(webservice.get_entradas_ps(), 6)
+
+	def test_un_txt_con_etiquetas_rotas_conserva_el_numero(self):
+		with open(gpio.ENTRADAS_PE, "wb") as handle:
+			handle.write(b"\xff\xfeGeneralEntradasPe: 42$$GeneralSalidasPe: 3$$\x00")
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 43)
+		self.assertEqual(webservice.get_salidas_pe(), 3)
+		self.assertFalse(os.path.exists(gpio.ENTRADAS_PE + ".corrupto"))
 
 	def test_una_base_danada_no_tumba_la_lectura_del_txt(self):
 		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 4$$GeneralSalidasPe: 2$$")

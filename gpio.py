@@ -450,19 +450,20 @@ def conectar_contadores():
 
 def leer_contadores_para_importar(path, campos):
 	try:
-		with open(path, "r") as handle:
-			filedata = handle.read()
+		with open(path, "rb") as handle:
+			crudo = handle.read()
 	except FileNotFoundError:
-		return {campo: 0 for campo in campos}
-	if not filedata.strip():
-		return {campo: 0 for campo in campos}
+		return {campo: 0 for campo in campos}, False
+	texto = crudo.decode("utf-8", "replace")
+	if not texto.strip():
+		return {campo: 0 for campo in campos}, False
 	valores = {}
 	for campo in campos:
 		label = campo + ": "
 		try:
-			start = filedata.index(label) + len(label)
-			end = filedata.index("$$", start)
-			valores[campo] = int(filedata[start:end].strip())
+			start = texto.index(label) + len(label)
+			end = texto.index("$$", start)
+			valores[campo] = int(texto[start:end].strip())
 		except (ValueError, IndexError):
 			valores[campo] = None
 	for campo in campos:
@@ -471,37 +472,55 @@ def leer_contadores_para_importar(path, campos):
 				valores[campo] = 0
 			continue
 		if valores[campo] is None:
-			raise ValueError("contador ilegible " + path)
-	return valores
+			print("Contador danado, la puerta sigue contando: " + path)
+			return {campo: 0 for campo in campos}, True
+	return valores, False
 
 
 def valores_txt_contadores():
 	valores = {}
-	valores.update(leer_contadores_para_importar(ENTRADAS_PE, CAMPOS_PE))
-	valores.update(leer_contadores_para_importar(ENTRADAS_PS, CAMPOS_PS))
-	return valores
+	corruptos = []
+	for path, campos in ((ENTRADAS_PE, CAMPOS_PE), (ENTRADAS_PS, CAMPOS_PS)):
+		leidos, corrupto = leer_contadores_para_importar(path, campos)
+		valores.update(leidos)
+		if corrupto:
+			corruptos.append(path)
+	return valores, corruptos
+
+
+def apartar_corruptos(rutas):
+	for path in rutas:
+		destino = path + ".corrupto"
+		if os.path.exists(destino):
+			destino = path + ".corrupto." + str(int(time.time()))
+		try:
+			os.replace(path, destino)
+			print("Contador danado apartado en " + destino)
+		except OSError as error:
+			print("No se pudo apartar el contador danado " + path, error)
 
 
 def asegurar_fila_contadores(con):
 	con.execute(CREATE_CONTADORES)
 	fila = con.execute("SELECT id FROM contadores WHERE id = 1").fetchone()
 	if fila:
-		return False
-	valores = valores_txt_contadores()
+		return []
+	valores, corruptos = valores_txt_contadores()
 	columnas = ", ".join(CAMPOS_CONTADOR)
 	marcas = ", ".join(["?"] * len(CAMPOS_CONTADOR))
 	con.execute(
 		"INSERT INTO contadores (id, " + columnas + ") VALUES (1, " + marcas + ")",
 		tuple(int(valores[campo]) for campo in CAMPOS_CONTADOR),
 	)
-	return True
+	return corruptos
 
 
 def preparar_contadores():
 	con = conectar_contadores()
+	corruptos = []
 	try:
 		con.execute("BEGIN IMMEDIATE")
-		asegurar_fila_contadores(con)
+		corruptos = asegurar_fila_contadores(con)
 		con.execute("COMMIT")
 	except Exception:
 		try:
@@ -511,6 +530,7 @@ def preparar_contadores():
 		raise
 	finally:
 		con.close()
+	apartar_corruptos(corruptos)
 
 
 def incrementar_contador(normal, predio):
@@ -519,9 +539,10 @@ def incrementar_contador(normal, predio):
 		raise ValueError(campo)
 	with contador_lock:
 		con = conectar_contadores()
+		corruptos = []
 		try:
 			con.execute("BEGIN IMMEDIATE")
-			asegurar_fila_contadores(con)
+			corruptos = asegurar_fila_contadores(con)
 			con.execute(
 				"UPDATE contadores SET " + campo + " = " + campo + " + 1 WHERE id = 1"
 			)
@@ -534,6 +555,7 @@ def incrementar_contador(normal, predio):
 			raise
 		finally:
 			con.close()
+		apartar_corruptos(corruptos)
 
 
 def tiempo_ms():
