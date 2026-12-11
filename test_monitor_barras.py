@@ -157,22 +157,24 @@ class MonitorBarrasTest(unittest.TestCase):
 		pulsos(monitor, "ss", momento, largo=25, cantidad=20)
 		self.assertEqual(gpio.plan_revision(monitor, "pe", "900", momento, 0), [])
 
-	def test_quince_pulsos_rapidos_avisan_y_catorce_no(self):
+	def test_treinta_pulsos_rapidos_en_la_ventana_avisan_y_veintinueve_no(self):
 		momento = gpio.VENTANA_SENSOR_MS
 		pocos = gpio.nuevo_monitor(0)
-		pulsos(pocos, "se", momento, largo=50, cantidad=14)
+		pulsos(pocos, "se", momento, largo=50, cantidad=29)
 		self.assertEqual(gpio.plan_revision(pocos, "pe", "900", momento, 0), [])
 		muchos = gpio.nuevo_monitor(0)
-		pulsos(muchos, "se", momento, largo=50, cantidad=15)
+		pulsos(muchos, "se", momento, largo=50, cantidad=30)
 		avisos = gpio.plan_revision(muchos, "pe", "900", momento, 0)
 		self.assertEqual(len(avisos), 1)
-		self.assertIn("demasiado rapidas", avisos[0][0])
+		self.assertIn("30 señales demasiado rapidas en los ultimos 30 min", avisos[0][0])
 
-	def test_las_senales_rapidas_repartidas_en_el_dia_avisan(self):
+	def test_las_senales_rapidas_fuera_de_los_30_min_no_cuentan(self):
 		monitor = gpio.nuevo_monitor(0)
-		monitor["rapidas_total"] = gpio.MIN_RAPIDAS_DIA
-		avisos = gpio.plan_revision(monitor, "ps", "900", gpio.VENTANA_SENSOR_MS, 0)
-		self.assertIn("40 señales demasiado rapidas", avisos[0][0])
+		momento = gpio.VENTANA_SENSOR_MS * 2
+		pulsos(monitor, "se", momento - gpio.VENTANA_SENSOR_MS - 60 * 1000, largo=50, cantidad=40)
+		pulsos(monitor, "se", momento, largo=50, cantidad=29)
+		self.assertEqual(gpio.plan_revision(monitor, "ps", "445", momento, 0), [])
+		self.assertEqual(len(monitor["rapidas"]), 29)
 
 	def test_la_puerta_de_salida_se_invierte_si_entran_muchos_mas(self):
 		monitor = gpio.nuevo_monitor(0)

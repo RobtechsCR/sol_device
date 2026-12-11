@@ -341,8 +341,7 @@ RUIDO_MS = 40
 PUENTE_MS = 200
 VENTANA_SENSOR_MS = 30 * 60 * 1000
 MIN_PULSOS_SANOS = 4
-MIN_RAPIDAS_VENTANA = 15
-MIN_RAPIDAS_DIA = 40
+MIN_RAPIDAS_VENTANA = 30
 MIN_MARCAS_DESBALANCE = 20
 FACTOR_DESBALANCE = 3
 DIFERENCIA_ENTRADA = 15
@@ -799,7 +798,6 @@ def nuevo_monitor(momento):
 		"flancos": {"se": [], "ss": [], "val": []},
 		"sanas": {"se": [], "ss": [], "val": []},
 		"rapidas": [],
-		"rapidas_total": 0,
 		"entradas": 0,
 		"salidas": 0,
 		"ultimo_aviso": {},
@@ -892,7 +890,6 @@ def observar_flanco(monitor, sensor, flanco, momento, umbral):
 		return
 	if sensor != "val" and RUIDO_MS < momento - inicio <= umbral:
 		monitor["rapidas"].append(momento)
-		monitor["rapidas_total"] += 1
 	elif momento - inicio > umbral:
 		monitor["sanas"][sensor].append(momento)
 		monitor["paso_sano"] = True
@@ -963,8 +960,9 @@ def mensaje_fijo(unidad, puerta, sensor, nivel, detectaron):
 
 
 def mensaje_rapidas(unidad, puerta, cantidad):
-	return "Bus %s puerta %s: %s señales demasiado rapidas. No entran como marca valida." % (
-		unidad, NOMBRE_PUERTA[puerta], cantidad,
+	minutos = VENTANA_SENSOR_MS // 60000
+	return "Bus %s puerta %s: %s señales demasiado rapidas en los ultimos %s min. No entran como marca valida." % (
+		unidad, NOMBRE_PUERTA[puerta], cantidad, minutos,
 	)
 
 
@@ -1045,11 +1043,9 @@ def plan_revision(monitor, puerta, unidad, momento, estado, niveles=None):
 				nivel = nivel_sensor(monitor, sensor, niveles)
 				pendientes.append((mensaje_fijo(unidad, puerta, sensor, nivel, detectaron), None))
 		recortar_hasta(monitor["rapidas"], momento, VENTANA_SENSOR_MS)
-		muchas = len(monitor["rapidas"]) >= MIN_RAPIDAS_VENTANA or monitor["rapidas_total"] >= MIN_RAPIDAS_DIA
-		if muchas and not silencio and puede_avisar(monitor, "rapidas", momento):
+		if len(monitor["rapidas"]) >= MIN_RAPIDAS_VENTANA and not silencio and puede_avisar(monitor, "rapidas", momento):
 			marcar_aviso(monitor, "rapidas", momento)
-			cantidad = max(len(monitor["rapidas"]), monitor["rapidas_total"])
-			pendientes.append((mensaje_rapidas(unidad, puerta, cantidad), None))
+			pendientes.append((mensaje_rapidas(unidad, puerta, len(monitor["rapidas"])), None))
 	balance = desequilibrio(monitor["entradas"], monitor["salidas"], puerta)
 	if balance is None:
 		return pendientes
