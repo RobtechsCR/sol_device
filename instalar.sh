@@ -18,6 +18,7 @@ SCRIPTS=(
 	aux4.py
 	aux5.py
 	actualizacion.sh
+	monitor.sh
 )
 SERVICIOS=(
 	gps
