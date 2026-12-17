@@ -31,6 +31,7 @@ class PosicionGpsTest(unittest.TestCase):
 		gps.ultimo_fix_lon = None
 		gps.candidato_fix = None
 		gps.log_reciente = []
+		gps.proximo_intento_aviso = 0
 		gps._temporales_limpiados = False
 		gps.atomic_write(self.gps_file, "Latitud:9.9044991667,Longitud: -84.1270158333,Velocidad: 0.071")
 		gps.atomic_write(self.km_file, "10")
@@ -143,8 +144,14 @@ class PosicionGpsTest(unittest.TestCase):
 		self.assertEqual(len(enviados), 1)
 		self.assertIn("Bus 457: gps sin fix desde", enviados[0])
 		self.assertIn("sin datos del puerto", enviados[0])
-		self.assertFalse(gps.vigilar_sin_fix(ahora + 30, enviar))
+		self.assertFalse(gps.vigilar_sin_fix(ahora + 7200, enviar))
 		self.assertEqual(len(enviados), 1)
+		self.assertTrue(gps.avisar_fix_recuperado(9.93, -84.08, ahora + 7300, enviar))
+		self.assertEqual(len(enviados), 2)
+		self.assertIn("Bus 457: gps con fix valido", enviados[1])
+		self.assertIn("9.93000,-84.08000", enviados[1])
+		self.assertFalse(gps.avisar_fix_recuperado(9.93, -84.08, ahora + 7400, enviar))
+		self.assertEqual(len(enviados), 2)
 
 	def test_no_avisa_antes_de_una_hora(self):
 		ahora = 1700000000

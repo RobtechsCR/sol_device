@@ -305,6 +305,7 @@ ultimo_fix_lat = None
 ultimo_fix_lon = None
 candidato_fix = None
 log_reciente = []
+proximo_intento_aviso = 0
 
 
 _temporales_limpiados = False
@@ -596,16 +597,13 @@ def asegurar_desde(texto, ahora):
 	return nuevo
 
 
-def leer_aviso():
-	try:
-		return int(read_text(ruta_aviso()).strip())
-	except ValueError:
-		return None
+def aviso_sin_fix_pendiente():
+	return read_text(ruta_aviso()).strip() == "sin-fix"
 
 
-def guardar_aviso(epoch):
+def marcar_aviso_sin_fix():
 	try:
-		atomic_write(ruta_aviso(), str(int(epoch)))
+		atomic_write(ruta_aviso(), "sin-fix\n")
 	except OSError as error:
 		print(error)
 
@@ -618,6 +616,7 @@ def olvidar_aviso():
 
 
 def vigilar_sin_fix(ahora=None, enviar=None):
+	global proximo_intento_aviso
 	ahora = time.time() if ahora is None else ahora
 	try:
 		texto = read_text(GPS_FILE)
@@ -628,20 +627,52 @@ def vigilar_sin_fix(ahora=None, enviar=None):
 		inicio = inicio_sin_fix(texto, ahora)
 		if ahora - inicio < AVISO_SIN_FIX_S:
 			return False
-		aviso = leer_aviso()
-		if aviso is not None and ahora - aviso < AVISO_SIN_FIX_S:
+		if aviso_sin_fix_pendiente():
+			return False
+		if ahora < proximo_intento_aviso:
 			return False
 		detalle = " | ".join(log_reciente[-3:]) or "sin datos del gps"
 		mensaje = texto_sin_fix(leer_unidad(), inicio, detalle)
 		enviar = enviar or enviar_mensaje_gps
 		if enviar(mensaje):
-			guardar_aviso(ahora)
+			marcar_aviso_sin_fix()
+			proximo_intento_aviso = 0
 			return True
-		guardar_aviso(ahora - AVISO_SIN_FIX_S + REINTENTO_AVISO_S)
+		proximo_intento_aviso = ahora + REINTENTO_AVISO_S
 		return False
 	except Exception as error:
 		print("No se pudo vigilar el gps", error)
 		return False
+
+
+def texto_fix_valido(unidad, cuando, latitud, longitud):
+	texto = "Bus %s: gps con fix valido %s. %.5f,%.5f" % (
+		unidad or "sin unidad",
+		hora_cr(cuando),
+		float(latitud),
+		float(longitud),
+	)
+	return texto[:320]
+
+
+def avisar_fix_recuperado(latitud, longitud, ahora=None, enviar=None):
+	global proximo_intento_aviso
+	ahora = time.time() if ahora is None else ahora
+	if not aviso_sin_fix_pendiente():
+		return False
+	if ahora < proximo_intento_aviso:
+		return False
+	mensaje = texto_fix_valido(leer_unidad(), ahora, latitud, longitud)
+	enviar = enviar or enviar_mensaje_gps
+	try:
+		if enviar(mensaje):
+			olvidar_aviso()
+			proximo_intento_aviso = 0
+			return True
+	except Exception as error:
+		print("No se pudo avisar el fix", error)
+	proximo_intento_aviso = ahora + REINTENTO_AVISO_S
+	return False
 
 
 def cargar_baseline():
@@ -806,7 +837,7 @@ def guardar_posicion(latitud, longitud, velocidad):
 	ultimo_fix_epoch = epoch
 	ultimo_fix_lat = latitud
 	ultimo_fix_lon = longitud
-	olvidar_aviso()
+	avisar_fix_recuperado(latitud, longitud, epoch)
 
 
 def handle_line(gps, line):
