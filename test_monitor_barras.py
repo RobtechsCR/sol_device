@@ -33,11 +33,23 @@ def pasos_conjunto(monitor, sensores, momento, cantidad=4, umbral=80):
 	aplicar_eventos(monitor, eventos_pasos(sensores, momento, cantidad, umbral), umbral)
 
 
+def pasos_sostenidos(monitor, sensores, momento, cantidad=None, umbral=80):
+	cantidad = gpio.MIN_PASOS_SENSOR_MUERTO if cantidad is None else cantidad
+	largo = umbral + 40
+	ultima = momento - gpio.PUENTE_MS - 1
+	primera = ultima - gpio.SPAN_SENSOR_MUERTO_MS
+	for indice in range(cantidad):
+		baja = primera if cantidad == 1 else primera + (ultima - primera) * indice // (cantidad - 1)
+		for sensor in sensores:
+			gpio.observar_flanco(monitor, sensor, "sube", baja - largo, umbral)
+			gpio.observar_flanco(monitor, sensor, "baja", baja, umbral)
+
+
 def monitor_con_dos_activos(callado, nivel=0):
 	momento = gpio.VENTANA_SENSOR_MS
 	monitor = gpio.nuevo_monitor(0)
 	activos = [sensor for sensor in gpio.SENSORES_BARRA if sensor != callado]
-	pasos_conjunto(monitor, activos, momento)
+	pasos_sostenidos(monitor, activos, momento)
 	if nivel:
 		monitor["nivel"][callado] = nivel
 	return monitor, momento
@@ -120,25 +132,35 @@ class MonitorBarrasTest(unittest.TestCase):
 		pasos_conjunto(monitor, gpio.SENSORES_BARRA, momento)
 		self.assertEqual(gpio.plan_revision(monitor, "pe", "900", momento, 0), [])
 
-	def test_un_solo_sensor_avisa_a_los_otros_dos(self):
+	def test_un_solo_sensor_no_avisa_aunque_pulse_media_hora(self):
 		momento = gpio.VENTANA_SENSOR_MS
 		monitor = gpio.nuevo_monitor(0)
-		pasos_conjunto(monitor, ["ss"], momento)
-		avisos = gpio.plan_revision(monitor, "ps", "900", momento, 0)
-		textos = [aviso[0] for aviso in avisos]
-		self.assertEqual(len(textos), 2)
-		self.assertTrue(any("sensor SE permanece en 0" in texto for texto in textos))
-		self.assertTrue(any("sensor VAL permanece en 0" in texto for texto in textos))
-		self.assertTrue(all("SS sí detecta el paso" in texto for texto in textos))
+		pasos_sostenidos(monitor, ["val"], momento, cantidad=12)
+		self.assertEqual(gpio.plan_revision(monitor, "ps", "452", momento, 0), [])
+
+	def test_una_rafaga_de_un_minuto_no_avisa(self):
+		momento = gpio.VENTANA_SENSOR_MS
+		monitor = gpio.nuevo_monitor(0)
+		for indice in range(12):
+			base = momento - 60 * 1000 + indice * 4000
+			for sensor in ("se", "val"):
+				gpio.observar_flanco(monitor, sensor, "sube", base, 80)
+				gpio.observar_flanco(monitor, sensor, "baja", base + 120, 80)
+		self.assertEqual(gpio.plan_revision(monitor, "ps", "452", momento, 0), [])
+
+	def test_una_marca_reciente_cancela_el_sensor_muerto(self):
+		monitor, momento = monitor_con_dos_activos("ss")
+		monitor["ultima_marca"] = momento - 5 * 60 * 1000
+		self.assertEqual(gpio.plan_revision(monitor, "ps", "452", momento, 0), [])
 
 	def test_cada_tipo_de_reporte_sale_una_vez_por_hora(self):
 		monitor, momento = monitor_con_dos_activos("val")
 		self.assertEqual(len(gpio.plan_revision(monitor, "pe", "900", momento, 0)), 1)
 		siguiente = momento + 30 * 60 * 1000
-		pasos_conjunto(monitor, ["se", "ss"], siguiente)
+		pasos_sostenidos(monitor, ["se", "ss"], siguiente)
 		self.assertEqual(gpio.plan_revision(monitor, "pe", "900", siguiente, 0), [])
 		otro = momento + gpio.COOLDOWN_AVISO_MS
-		pasos_conjunto(monitor, ["se", "ss"], otro)
+		pasos_sostenidos(monitor, ["se", "ss"], otro)
 		avisos = gpio.plan_revision(monitor, "pe", "900", otro, 0)
 		self.assertEqual(len(avisos), 1)
 		self.assertIn("sensor VAL permanece en 0", avisos[0][0])

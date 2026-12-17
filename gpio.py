@@ -340,7 +340,8 @@ SEPARACION_PASAJEROS_MS = 500
 RUIDO_MS = 40
 PUENTE_MS = 200
 VENTANA_SENSOR_MS = 30 * 60 * 1000
-MIN_PULSOS_SANOS = 4
+MIN_PASOS_SENSOR_MUERTO = 8
+SPAN_SENSOR_MUERTO_MS = 25 * 60 * 1000
 MIN_RAPIDAS_VENTANA = 30
 MIN_MARCAS_DESBALANCE = 20
 FACTOR_DESBALANCE = 3
@@ -800,6 +801,7 @@ def nuevo_monitor(momento):
 		"rapidas": [],
 		"entradas": 0,
 		"salidas": 0,
+		"ultima_marca": None,
 		"ultimo_aviso": {},
 		"paso_abierto": False,
 		"paso_vistos": set(),
@@ -895,11 +897,16 @@ def observar_flanco(monitor, sensor, flanco, momento, umbral):
 		monitor["paso_sano"] = True
 
 
-def anotar_marca(monitor, decision):
+def anotar_marca(monitor, decision, momento=None):
 	if decision == "entrada":
 		monitor["entradas"] += 1
 	elif decision == "salida":
 		monitor["salidas"] += 1
+	else:
+		return
+	if momento is None:
+		momento = tiempo_ms()
+	monitor["ultima_marca"] = momento
 
 
 def puede_avisar(monitor, clave, momento):
@@ -991,16 +998,29 @@ def recortar_pasos(monitor, momento):
 	monitor["pasos"] = [paso for paso in monitor.get("pasos", []) if paso[0] >= limite]
 
 
-def patron_pasos(pasos):
-	if len(pasos) < MIN_PULSOS_SANOS:
-		return None
-	primero = pasos[0][1]
-	if not primero or len(primero) >= len(SENSORES_BARRA):
-		return None
-	for paso in pasos:
-		if paso[1] != primero:
-			return None
-	return primero
+def sin_marca_reciente(monitor, momento):
+	ultima = monitor.get("ultima_marca")
+	if ultima is None:
+		return momento - monitor["inicio"] >= VENTANA_SENSOR_MS
+	return momento - ultima >= VENTANA_SENSOR_MS
+
+
+def sensores_muertos(monitor, momento):
+	if not sin_marca_reciente(monitor, momento):
+		return []
+	pasos = monitor.get("pasos", [])
+	muertos = []
+	for sensor in SENSORES_BARRA:
+		if monitor["sanas"][sensor]:
+			continue
+		otros = frozenset(item for item in SENSORES_BARRA if item != sensor)
+		juntos = [paso for paso in pasos if paso[1] == otros]
+		if len(juntos) < MIN_PASOS_SENSOR_MUERTO:
+			continue
+		if juntos[-1][0] - juntos[0][0] < SPAN_SENSOR_MUERTO_MS:
+			continue
+		muertos.append((sensor, [item for item in SENSORES_BARRA if item in otros]))
+	return muertos
 
 
 def nivel_sensor(monitor, sensor, niveles):
@@ -1030,18 +1050,13 @@ def plan_revision(monitor, puerta, unidad, momento, estado, niveles=None):
 		for sensor in SENSORES_BARRA:
 			recortar_hasta(monitor["sanas"][sensor], momento, VENTANA_SENSOR_MS)
 			recortar_hasta(monitor["flancos"][sensor], momento, VENTANA_SENSOR_MS)
-		patron = patron_pasos(monitor.get("pasos", []))
-		if patron is not None:
-			detectaron = [sensor for sensor in SENSORES_BARRA if sensor in patron]
-			for sensor in SENSORES_BARRA:
-				if sensor in patron:
-					continue
-				clave = "fijo-" + sensor
-				if silencio or not puede_avisar(monitor, clave, momento):
-					continue
-				marcar_aviso(monitor, clave, momento)
-				nivel = nivel_sensor(monitor, sensor, niveles)
-				pendientes.append((mensaje_fijo(unidad, puerta, sensor, nivel, detectaron), None))
+		for sensor, detectaron in sensores_muertos(monitor, momento):
+			clave = "fijo-" + sensor
+			if silencio or not puede_avisar(monitor, clave, momento):
+				continue
+			marcar_aviso(monitor, clave, momento)
+			nivel = nivel_sensor(monitor, sensor, niveles)
+			pendientes.append((mensaje_fijo(unidad, puerta, sensor, nivel, detectaron), None))
 		recortar_hasta(monitor["rapidas"], momento, VENTANA_SENSOR_MS)
 		if len(monitor["rapidas"]) >= MIN_RAPIDAS_VENTANA and not silencio and puede_avisar(monitor, "rapidas", momento):
 			marcar_aviso(monitor, "rapidas", momento)
@@ -1248,7 +1263,7 @@ def intentar_cierre(puerta, umbral, momento=None):
 	with estado_lock:
 		resultado = cerrar_si_listo(estado, umbral, momento)
 		if puerta in monitores:
-			anotar_marca(monitores[puerta], resultado[0])
+			anotar_marca(monitores[puerta], resultado[0], momento)
 	publicar_marca(puerta, resultado)
 	return resultado
 
@@ -1270,7 +1285,7 @@ def evento_barra(estado, sensor, flanco, momento, umbral, puerta=None):
 		cuenta = sensor_para_conteo(puerta, sensor, salida_invertida)
 		resultado = registrar_evento(estado, cuenta, flanco, momento, umbral)
 		if puerta in monitores:
-			anotar_marca(monitores[puerta], resultado[0])
+			anotar_marca(monitores[puerta], resultado[0], momento)
 		return resultado
 
 
