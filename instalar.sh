@@ -80,7 +80,7 @@ instalar_wiringpi() {
 		return 0
 	fi
 	echo "Instalando wiringOP."
-	apt_get install -y git swig python3-dev python3-setuptools
+	apt_get install -y git swig python3-dev python3-setuptools libcrypt-dev
 	mkdir -p /home/orangepi
 	if [ ! -d /home/orangepi/wiringOP-Python/.git ]; then
 		rm -rf /home/orangepi/wiringOP-Python
@@ -139,7 +139,7 @@ EOF
 
 echo "Actualizando paquetes. Si Ubuntu esta actualizando, el instalador espera."
 apt_get update
-apt_get install -y git swig python3-dev python3-setuptools python3-pip python3-evdev sqlite3 lm-sensors
+apt_get install -y git swig python3-dev python3-setuptools python3-pip python3-evdev sqlite3 lm-sensors libcrypt-dev
 
 instalar_wiringpi
 
