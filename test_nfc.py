@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 
 import nfc
@@ -299,6 +300,14 @@ class AsistenciaTest(unittest.TestCase):
 		self.assertFalse(nfc.process_queue_once())
 		self.assertEqual(llamadas, ["a36f48n9", "a36f48n9"])
 		self.assertEqual([item["codigo"] for item in nfc.load_queue()], ["a36f48n9", "b36f48n9"])
+
+	def test_una_posicion_vieja_no_se_usa(self):
+		with open(nfc.GPS_FILE, "w") as handle:
+			handle.write("Latitud:9.93,Longitud: -84.08,Velocidad: 1\nFix:%d" % (int(time.time()) - 7200))
+		self.assertEqual(nfc.read_position(), (0.0, 0.0))
+		with open(nfc.GPS_FILE, "w") as handle:
+			handle.write("Latitud:9.93,Longitud: -84.08,Velocidad: 1\nFix:%d" % int(time.time()))
+		self.assertEqual(nfc.read_position(), (9.93, -84.08))
 
 	def test_un_codigo_corto_no_reanuda_el_envio(self):
 		nfc._bloqueo_procedimiento = True

@@ -464,21 +464,75 @@ def read_gps_field(prefix, end_at_comma):
 		start = filedata.index(prefix) + len(prefix)
 		if end_at_comma:
 			end = filedata.index(",", start)
-			return float(filedata[start:end].strip())
-		return float(filedata[start:].strip())
-	except (OSError, ValueError):
+			token = filedata[start:end]
+		else:
+			token = filedata[start:].splitlines()[0].split(",")[0]
+		return float(token.strip())
+	except (OSError, ValueError, IndexError):
 		return 0.0
 
 
+def extraer_epoch_gps(texto, marca):
+	if marca not in texto:
+		return None
+	resto = texto.split(marca, 1)[1].strip().split()
+	if not resto:
+		return None
+	try:
+		return int(float(resto[0]))
+	except ValueError:
+		return None
+
+
+def en_costa_rica_gps(latitud, longitud):
+	try:
+		latitud = float(latitud)
+		longitud = float(longitud)
+	except (TypeError, ValueError):
+		return False
+	if latitud != latitud or longitud != longitud:
+		return False
+	return 8.0 <= latitud <= 11.25 and -85.98 <= longitud <= -82.50
+
+
+def gps_util():
+	try:
+		with open(GPS_FILE, "r") as handle:
+			texto = handle.read()
+	except OSError:
+		return False
+	if "Latitud:" not in texto or "Longitud: " not in texto:
+		return False
+	try:
+		lat_start = texto.index("Latitud:") + 8
+		lat_end = texto.index(",", lat_start)
+		lng_start = texto.index("Longitud: ") + 10
+		lng_end = texto.index(",", lng_start)
+		latitud = float(texto[lat_start:lat_end].strip())
+		longitud = float(texto[lng_start:lng_end].strip())
+	except (ValueError, IndexError):
+		return False
+	epoch = extraer_epoch_gps(texto, "Fix:")
+	if epoch is None or not (0 <= time.time() - epoch <= 60):
+		return False
+	return en_costa_rica_gps(latitud, longitud)
+
+
 def get_latitud():
+	if not gps_util():
+		return 0.0
 	return read_gps_field("Latitud:", True)
 
 
 def get_longitud():
+	if not gps_util():
+		return 0.0
 	return read_gps_field("Longitud: ", True)
 
 
 def get_velocidad():
+	if not gps_util():
+		return 0.0
 	velocidad = read_gps_field("Velocidad: ", False)
 	print(velocidad)
 	return velocidad
