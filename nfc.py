@@ -475,15 +475,22 @@ def read_position():
 	try:
 		with open(GPS_FILE, "r") as handle:
 			data = handle.read()
-		if "Latitud:" not in data or "Longitud: " not in data:
+		if "Latitud:" not in data or "Longitud: " not in data or "Fix:" not in data:
 			return 0.0, 0.0
 		lat_start = data.index("Latitud:") + 8
 		lat_end = data.index(",", lat_start)
 		lng_start = data.index("Longitud: ") + 10
 		lng_end = data.index(",", lng_start)
-		return float(data[lat_start:lat_end].strip()), float(data[lng_start:lng_end].strip())
-	except (OSError, ValueError):
+		latitud = float(data[lat_start:lat_end].strip())
+		longitud = float(data[lng_start:lng_end].strip())
+		epoch = int(float(data.split("Fix:", 1)[1].strip().split()[0]))
+	except (OSError, ValueError, IndexError):
 		return 0.0, 0.0
+	if not (0 <= time.time() - epoch <= 60):
+		return 0.0, 0.0
+	if not (8.0 <= latitud <= 11.25 and -85.98 <= longitud <= -82.50):
+		return 0.0, 0.0
+	return latitud, longitud
 
 
 def nueva_lectura(codigo, bus, lat, lng, fecha, accuracy=DEFAULT_ACCURACY_METERS):

@@ -285,6 +285,11 @@ import zeep
 BASE_DIR = "/home/orangepi/Documents"
 DEVICE_ID_PATH = os.path.join(BASE_DIR, "device_id.txt")
 GPS_FILE = os.path.join(BASE_DIR, "gps.txt")
+EDAD_FIX_RECIENTE = 60
+LAT_MIN = 8.0
+LAT_MAX = 11.25
+LON_MIN = -85.98
+LON_MAX = -82.50
 KM_FILE = os.path.join(BASE_DIR, "km.txt")
 SERVER_STATUS = os.path.join(BASE_DIR, "serverstatus.txt")
 FECHA_FILE = os.path.join(BASE_DIR, "fecha_srv.txt")
@@ -601,17 +606,62 @@ def interpretar_predio(value):
 	return None
 
 
-def coordenadas_actuales():
-	lat = get_latitud()
-	lng = get_longitud()
+def leer_gps():
 	try:
-		lat_n = float(lat)
-		lng_n = float(lng)
+		with open(GPS_FILE, "r") as handle:
+			return handle.read()
+	except OSError:
+		return ""
+
+
+def extraer_epoch(texto, marca):
+	if marca not in texto:
+		return None
+	resto = texto.split(marca, 1)[1].strip().split()
+	if not resto:
+		return None
+	try:
+		return int(float(resto[0]))
+	except ValueError:
+		return None
+
+
+def en_costa_rica(latitud, longitud):
+	try:
+		latitud = float(latitud)
+		longitud = float(longitud)
 	except (TypeError, ValueError):
+		return False
+	if latitud != latitud or longitud != longitud:
+		return False
+	return LAT_MIN <= latitud <= LAT_MAX and LON_MIN <= longitud <= LON_MAX
+
+
+def punto_util(texto, ahora=None):
+	if "Latitud:" not in texto or "Longitud: " not in texto:
 		return None
-	if lat_n == 0.0 and lng_n == 0.0:
+	try:
+		lat_start = texto.index("Latitud:") + 8
+		lat_end = texto.index(",", lat_start)
+		lng_start = texto.index("Longitud: ") + 10
+		lng_end = texto.index(",", lng_start)
+		latitud = float(texto[lat_start:lat_end].strip())
+		longitud = float(texto[lng_start:lng_end].strip())
+	except (ValueError, IndexError):
 		return None
-	return str(lat), str(lng)
+	epoch = extraer_epoch(texto, "Fix:")
+	ahora = time.time() if ahora is None else ahora
+	if epoch is None or not (0 <= ahora - epoch <= EDAD_FIX_RECIENTE):
+		return None
+	if not en_costa_rica(latitud, longitud):
+		return None
+	return latitud, longitud
+
+
+def coordenadas_actuales():
+	if punto_util(leer_gps()) is None:
+		return None
+	return str(get_latitud()), str(get_longitud())
 
 
 def consultar_predio():
@@ -720,7 +770,8 @@ def get_velocidad():
 		if "Velocidad: " not in filedata:
 			return 0.0
 		start = filedata.index("Velocidad: ") + 11
-		velocidad = float(filedata[start:].strip())
+		token = filedata[start:].splitlines()[0].split(",")[0].strip()
+		velocidad = float(token)
 		print(velocidad)
 		return velocidad
 	except (OSError, ValueError):
@@ -732,6 +783,9 @@ def texto_transmision(params):
 
 
 def send_data_srv():
+	if punto_util(leer_gps()) is None:
+		print("Sin fix reciente, no se transmite")
+		return
 	try:
 		print("Unidad Sol:" + getUnidad())
 	except Exception as error:

@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 
 import gpio
@@ -79,7 +80,7 @@ class PredioTest(unittest.TestCase):
 			self.assertEqual(handle.read().strip(), "1")
 
 	def test_guarda_el_resultado_de_esEnPredio(self):
-		self.escribir(webservice.GPS_FILE, "Latitud:9.93,Longitud: -84.08,Velocidad: 0")
+		self.escribir(webservice.GPS_FILE, "Latitud:9.93,Longitud: -84.08,Velocidad: 0\nFix:%d" % int(time.time()))
 		llamadas = []
 
 		def consultar():
@@ -271,6 +272,54 @@ class PredioTest(unittest.TestCase):
 		fila = con.execute("SELECT GeneralEntradasPe, GeneralSalidasPe FROM monitoreo").fetchone()
 		con.close()
 		self.assertEqual(fila, (5, 2))
+
+	def test_no_transmite_sin_fix_reciente(self):
+		self.escribir(webservice.GPS_FILE, "Latitud:9.93,Longitud: -84.08,Velocidad: 12.5\nFix:%d" % (int(time.time()) - 7200))
+		llamadas = []
+		original = webservice.enviar_transmision
+		webservice.enviar_transmision = lambda params: llamadas.append(params)
+		try:
+			webservice.send_data_srv()
+		finally:
+			webservice.enviar_transmision = original
+		self.assertEqual(llamadas, [])
+
+	def test_no_transmite_una_coordenada_fuera_de_costa_rica(self):
+		self.escribir(webservice.GPS_FILE, "Latitud:20.0,Longitud: -84.08,Velocidad: 12.5\nFix:%d" % int(time.time()))
+		llamadas = []
+		original = webservice.enviar_transmision
+		webservice.enviar_transmision = lambda params: llamadas.append(params)
+		try:
+			webservice.send_data_srv()
+		finally:
+			webservice.enviar_transmision = original
+		self.assertEqual(llamadas, [])
+		self.assertIsNone(webservice.coordenadas_actuales())
+
+	def test_transmite_con_fix_reciente_en_costa_rica(self):
+		self.escribir(webservice.DEVICE_ID_PATH, "abc12345")
+		self.escribir(webservice.GPS_FILE, "Latitud:9.93,Longitud: -84.08,Velocidad: 12.5\nFix:%d" % int(time.time()))
+		self.escribir(webservice.KM_FILE, "3.5")
+		llamadas = []
+		originales = (webservice.getUnidad, webservice.enviar_transmision)
+		webservice.getUnidad = lambda: "458"
+		webservice.enviar_transmision = lambda params: llamadas.append(params)
+		try:
+			webservice.send_data_srv()
+		finally:
+			webservice.getUnidad, webservice.enviar_transmision = originales
+		self.assertEqual(len(llamadas), 1)
+		self.assertEqual(llamadas[0][2], "9.93")
+		self.assertEqual(llamadas[0][3], "-84.08")
+		self.assertEqual(llamadas[0][4], "12.5")
+
+	def test_un_gps_viejo_no_se_lee_como_posicion_actual(self):
+		self.escribir(sql.GPS_FILE, "Latitud:9.93,Longitud: -84.08,Velocidad: 40\nFix:%d" % (int(time.time()) - 7200))
+		self.assertEqual(sql.get_latitud(), 0.0)
+		self.assertEqual(sql.get_longitud(), 0.0)
+		self.escribir(sql.GPS_FILE, "Latitud:9.93,Longitud: -84.08,Velocidad: 40\nFix:%d" % int(time.time()))
+		self.assertEqual(sql.get_latitud(), 9.93)
+		self.assertEqual(sql.get_longitud(), -84.08)
 
 
 if __name__ == "__main__":
