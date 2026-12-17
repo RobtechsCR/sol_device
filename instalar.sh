@@ -42,6 +42,31 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 
+apt_get() {
+	local intento salida codigo
+	for intento in 1 2 3 4 5 6 7 8 9 10 11 12; do
+		set +e
+		salida="$(apt-get -o DPkg::Lock::Timeout=60 "$@" 2>&1)"
+		codigo=$?
+		set -e
+		printf '%s\n' "$salida"
+		if [ "$codigo" -eq 0 ]; then
+			return 0
+		fi
+		case "$salida" in
+			*"Could not get lock"*|*"Unable to acquire the dpkg frontend lock"*|*"dpkg frontend lock"*)
+				echo "apt esta ocupado por otro proceso. Reintento ${intento} de 12."
+				sleep 15
+				;;
+			*)
+				return "$codigo"
+				;;
+		esac
+	done
+	echo "apt siguio ocupado. Cuando termine la actualizacion de Ubuntu, ejecute de nuevo: sudo bash instalar.sh"
+	return 1
+}
+
 pip_instalar() {
 	if python3 -m pip install "$@"; then
 		return 0
@@ -55,7 +80,7 @@ instalar_wiringpi() {
 		return 0
 	fi
 	echo "Instalando wiringOP."
-	apt-get install -y git swig python3-dev python3-setuptools
+	apt_get install -y git swig python3-dev python3-setuptools
 	mkdir -p /home/orangepi
 	if [ ! -d /home/orangepi/wiringOP-Python/.git ]; then
 		rm -rf /home/orangepi/wiringOP-Python
@@ -112,9 +137,9 @@ EOF
 	chmod 600 "$archivo"
 }
 
-echo "Actualizando paquetes."
-apt-get update
-apt-get install -y git swig python3-dev python3-setuptools python3-pip python3-evdev sqlite3 lm-sensors
+echo "Actualizando paquetes. Si Ubuntu esta actualizando, el instalador espera."
+apt_get update
+apt_get install -y git swig python3-dev python3-setuptools python3-pip python3-evdev sqlite3 lm-sensors
 
 instalar_wiringpi
 
@@ -124,7 +149,7 @@ if ! python3 -c "import evdev" >/dev/null 2>&1; then
 	pip_instalar evdev
 fi
 
-if ! apt-get install -y sqlitebrowser; then
+if ! apt_get install -y sqlitebrowser; then
 	echo "sqlitebrowser no se instalo. El resto del instalador continua."
 fi
 
