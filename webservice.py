@@ -466,24 +466,21 @@ def getUnidad():
 	return str(result)
 
 
-def read_marked(path, label):
-	try:
-		with open(path, "r") as handle:
-			filedata = handle.read()
-		start = filedata.index(label) + len(label)
-		end = filedata.index("$$", start)
-		return int(filedata[start:end].strip())
-	except (OSError, ValueError):
-		return 0
+def base_corrupta(error):
+	texto = str(error).lower()
+	return "malformed" in texto or "not a database" in texto or "disk image" in texto
 
 
 def leer_tabla_contadores(path):
 	if not path or not os.path.isfile(path):
 		return None
 	try:
-		con = sqlite3.connect(path, timeout=5)
-	except sqlite3.Error:
-		return None
+		con = sqlite3.connect(path, timeout=1)
+		con.execute("PRAGMA busy_timeout=1000")
+	except sqlite3.Error as error:
+		if base_corrupta(error):
+			return None
+		raise
 	try:
 		existe = con.execute(
 			"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'contadores'"
@@ -496,61 +493,66 @@ def leer_tabla_contadores(path):
 		if not fila:
 			return None
 		return {campo: int(fila[indice]) for indice, campo in enumerate(CAMPOS_CONTADOR)}
-	except sqlite3.Error:
-		return None
 	finally:
 		con.close()
 
 
 def leer_contadores_db():
+	ocupada = False
 	vistos = []
 	for path in (CONTADORES_PATH, DB_PATH):
 		if path in vistos:
 			continue
 		vistos.append(path)
-		valores = leer_tabla_contadores(path)
+		try:
+			valores = leer_tabla_contadores(path)
+		except sqlite3.OperationalError:
+			ocupada = True
+			continue
 		if valores is not None:
 			return valores
+	if ocupada:
+		raise sqlite3.OperationalError("contadores ocupados")
 	return None
 
 
-def leer_contador(campo, path, label):
+def leer_contador(campo):
 	valores = leer_contadores_db()
-	if valores is not None and campo in valores:
-		return valores[campo]
-	return read_marked(path, label)
+	if valores is None:
+		return 0
+	return valores[campo]
 
 
 def get_salidas_pe():
-	return leer_contador("GeneralSalidasPe", ENTRADAS_PE, "GeneralSalidasPe: ")
+	return leer_contador("GeneralSalidasPe")
 
 
 def get_salidas_ps():
-	return leer_contador("GeneralSalidasPs", ENTRADAS_PS, "GeneralSalidasPs: ")
+	return leer_contador("GeneralSalidasPs")
 
 
 def get_entradas_pe():
-	return leer_contador("GeneralEntradasPe", ENTRADAS_PE, "GeneralEntradasPe: ")
+	return leer_contador("GeneralEntradasPe")
 
 
 def get_entradas_ps():
-	return leer_contador("GeneralEntradasPs", ENTRADAS_PS, "GeneralEntradasPs: ")
+	return leer_contador("GeneralEntradasPs")
 
 
 def get_entradas_pe_predio():
-	return leer_contador("GeneralEntradasPe_Predio", ENTRADAS_PE, "GeneralEntradasPe_Predio: ")
+	return leer_contador("GeneralEntradasPe_Predio")
 
 
 def get_salidas_pe_predio():
-	return leer_contador("GeneralSalidasPe_Predio", ENTRADAS_PE, "GeneralSalidasPe_Predio: ")
+	return leer_contador("GeneralSalidasPe_Predio")
 
 
 def get_entradas_ps_predio():
-	return leer_contador("GeneralEntradasPs_Predio", ENTRADAS_PS, "GeneralEntradasPs_Predio: ")
+	return leer_contador("GeneralEntradasPs_Predio")
 
 
 def get_salidas_ps_predio():
-	return leer_contador("GeneralSalidasPs_Predio", ENTRADAS_PS, "GeneralSalidasPs_Predio: ")
+	return leer_contador("GeneralSalidasPs_Predio")
 
 
 def parse_db_config(text):
@@ -585,7 +587,7 @@ def db_config():
 	return config
 
 
-def connect_mysql():
+def connect_mysql(connect_timeout=5, read_timeout=8):
 	import pymysql
 	config = db_config()
 	if not config.get("user"):
@@ -596,9 +598,9 @@ def connect_mysql():
 		user=config["user"],
 		password=config["password"],
 		database=config["database"],
-		connect_timeout=5,
-		read_timeout=8,
-		write_timeout=8,
+		connect_timeout=connect_timeout,
+		read_timeout=read_timeout,
+		write_timeout=read_timeout,
 		autocommit=True,
 		charset="utf8mb4",
 	)
@@ -714,7 +716,7 @@ def consultar_predio():
 	coords = coordenadas_actuales()
 	if coords is None:
 		return None
-	connection = connect_mysql()
+	connection = connect_mysql(connect_timeout=2, read_timeout=2)
 	try:
 		with connection.cursor() as cursor:
 			cursor.execute(SQL_PREDIO, (float(coords[0]), float(coords[1])))
@@ -727,23 +729,67 @@ def consultar_predio():
 	return interpretar_predio(value)
 
 
-def leer_predio():
+CREATE_PREDIO = """
+CREATE TABLE IF NOT EXISTS predio (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	activo INTEGER NOT NULL,
+	lat REAL,
+	lon REAL,
+	epoch REAL NOT NULL
+)
+"""
+
+
+def guardar_estado_predio(activo, latitud, longitud, epoch):
+	os.makedirs(os.path.dirname(CONTADORES_PATH) or ".", exist_ok=True)
+	con = sqlite3.connect(CONTADORES_PATH, timeout=1, isolation_level=None)
 	try:
-		with open(PREDIO_FILE, "r") as handle:
-			return handle.read().strip()
-	except OSError:
-		return ""
+		con.execute("PRAGMA busy_timeout=1000")
+		con.execute(CREATE_PREDIO)
+		con.execute(
+			"INSERT INTO predio (id, activo, lat, lon, epoch) VALUES (1, ?, ?, ?, ?) "
+			"ON CONFLICT(id) DO UPDATE SET activo = excluded.activo, lat = excluded.lat, "
+			"lon = excluded.lon, epoch = excluded.epoch",
+			(1 if activo else 0, latitud, longitud, epoch),
+		)
+	finally:
+		con.close()
+
+
+def predio_guardado():
+	if not os.path.isfile(CONTADORES_PATH):
+		return None
+	try:
+		con = sqlite3.connect(CONTADORES_PATH, timeout=1)
+	except sqlite3.Error:
+		return None
+	try:
+		existe = con.execute(
+			"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'predio'"
+		).fetchone()
+		if not existe:
+			return None
+		fila = con.execute("SELECT activo FROM predio WHERE id = 1").fetchone()
+	except sqlite3.Error:
+		return None
+	finally:
+		con.close()
+	if not fila:
+		return None
+	return int(fila[0]) == 1
 
 
 def actualizar_predio():
 	estado = consultar_predio()
 	if estado is None:
 		return
-	nuevo = "1" if estado else "0"
-	if leer_predio() == nuevo:
+	coords = coordenadas_actuales()
+	if coords is None:
 		return
-	atomic_write(PREDIO_FILE, nuevo + "\n")
-	print("En predio " + nuevo)
+	anterior = predio_guardado()
+	guardar_estado_predio(bool(estado), float(coords[0]), float(coords[1]), time.time())
+	if anterior is None or anterior != bool(estado):
+		print("En predio " + ("1" if estado else "0"))
 
 
 def parametros_transmision():

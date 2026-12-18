@@ -305,18 +305,6 @@ PREDIO_HOLGURA_M = 400
 PREDIO_HOLGURA_S = 600
 SQL_PREDIO = "SELECT esEnPredio(%s, %s)"
 UNIDAD_FILE = os.path.join(BASE_DIR, "unidad_srv.txt")
-CAMPOS_PE = (
-	"GeneralEntradasPe",
-	"GeneralSalidasPe",
-	"GeneralEntradasPe_Predio",
-	"GeneralSalidasPe_Predio",
-)
-CAMPOS_PS = (
-	"GeneralEntradasPs",
-	"GeneralSalidasPs",
-	"GeneralEntradasPs_Predio",
-	"GeneralSalidasPs_Predio",
-)
 CAMPOS_CONTADOR = (
 	"GeneralEntradasPe",
 	"GeneralSalidasPe",
@@ -338,6 +326,15 @@ CREATE TABLE IF NOT EXISTS contadores (
 	GeneralSalidasPe_Predio INTEGER NOT NULL DEFAULT 0,
 	GeneralEntradasPs_Predio INTEGER NOT NULL DEFAULT 0,
 	GeneralSalidasPs_Predio INTEGER NOT NULL DEFAULT 0
+)
+"""
+CREATE_PREDIO = """
+CREATE TABLE IF NOT EXISTS predio (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	activo INTEGER NOT NULL,
+	lat REAL,
+	lon REAL,
+	epoch REAL NOT NULL
 )
 """
 PINES_BARRA = {
@@ -487,22 +484,9 @@ def interpretar_predio(value):
 	return numero == 1.0
 
 
-def en_predio_archivo():
-	try:
-		with open(PREDIO_FILE, "r") as handle:
-			lineas = handle.read().strip().splitlines()
-	except OSError:
-		return False
-	if not lineas:
-		return False
-	return lineas[0].strip() == "1"
-
-
 def en_predio():
 	with predio_lock:
-		if predio_consultado:
-			return predio_activo
-	return en_predio_archivo()
+		return bool(predio_consultado and predio_activo)
 
 
 def punto_cerca(lat1, lon1, lat2, lon2, metros):
@@ -554,7 +538,7 @@ def leer_punto_gps(ahora=None):
 
 def consultar_es_en_predio(latitud, longitud, conectar=None):
 	try:
-		conexion = conectar_mysql(SOS_DB_NAME, conectar=conectar)
+		conexion = conectar_mysql(SOS_DB_NAME, conectar=conectar, connect_timeout=2, read_timeout=2)
 	except Exception as error:
 		print("No se pudo consultar el predio", error)
 		return None
@@ -579,6 +563,69 @@ def consultar_es_en_predio(latitud, longitud, conectar=None):
 	return estado
 
 
+def guardar_estado_predio(activo, latitud, longitud, epoch):
+	try:
+		con = conectar_archivo(CONTADORES_PATH)
+	except sqlite3.Error as error:
+		print("No se pudo guardar el predio", error)
+		return
+	try:
+		con.execute(CREATE_PREDIO)
+		con.execute(
+			"INSERT INTO predio (id, activo, lat, lon, epoch) VALUES (1, ?, ?, ?, ?) "
+			"ON CONFLICT(id) DO UPDATE SET activo = excluded.activo, lat = excluded.lat, "
+			"lon = excluded.lon, epoch = excluded.epoch",
+			(1 if activo else 0, latitud, longitud, epoch),
+		)
+	except sqlite3.Error as error:
+		print("No se pudo guardar el predio", error)
+	finally:
+		con.close()
+
+
+def cargar_predio():
+	global predio_activo, predio_consultado, predio_lat, predio_lon, predio_epoch
+	if not os.path.isfile(CONTADORES_PATH):
+		return False
+	try:
+		con = sqlite3.connect(CONTADORES_PATH, timeout=5)
+	except sqlite3.Error:
+		return False
+	try:
+		existe = con.execute(
+			"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'predio'"
+		).fetchone()
+		if not existe:
+			return False
+		fila = con.execute("SELECT activo, lat, lon, epoch FROM predio WHERE id = 1").fetchone()
+	except sqlite3.Error:
+		return False
+	finally:
+		con.close()
+	if not fila:
+		return False
+	with predio_lock:
+		predio_activo = int(fila[0]) == 1
+		predio_lat = fila[1]
+		predio_lon = fila[2]
+		predio_epoch = float(fila[3] or 0)
+		predio_consultado = True
+	return predio_activo
+
+
+def aplicar_predio(activo, latitud=None, longitud=None, epoch=None):
+	global predio_activo, predio_consultado, predio_lat, predio_lon, predio_epoch
+	epoch = time.time() if epoch is None else epoch
+	with predio_lock:
+		predio_activo = bool(activo)
+		predio_consultado = True
+		predio_lat = latitud
+		predio_lon = longitud
+		predio_epoch = epoch
+	guardar_estado_predio(predio_activo, latitud, longitud, epoch)
+	return predio_activo
+
+
 def refrescar_predio(consultar=None, ahora=None):
 	global predio_activo, predio_consultado, predio_lat, predio_lon, predio_epoch
 	ahora = time.time() if ahora is None else ahora
@@ -593,6 +640,7 @@ def refrescar_predio(consultar=None, ahora=None):
 		estado = None
 	if not isinstance(estado, bool):
 		estado = interpretar_predio(estado)
+	guardar = None
 	with predio_lock:
 		if estado is None:
 			if (
@@ -604,26 +652,27 @@ def refrescar_predio(consultar=None, ahora=None):
 				return True
 			if predio_consultado:
 				return predio_activo
-		else:
-			cambio = (not predio_consultado) or predio_activo != estado
-			predio_activo = estado
-			predio_consultado = True
-			predio_lat = punto[0]
-			predio_lon = punto[1]
-			predio_epoch = ahora
-			if cambio:
-				print("En predio " + ("1" if estado else "0"))
-			return predio_activo
-	return en_predio_archivo()
+			return False
+		cambio = (not predio_consultado) or predio_activo != estado
+		predio_activo = estado
+		predio_consultado = True
+		predio_lat = punto[0]
+		predio_lon = punto[1]
+		predio_epoch = ahora
+		if cambio:
+			print("En predio " + ("1" if estado else "0"))
+		guardar = (predio_activo, predio_lat, predio_lon, predio_epoch)
+	guardar_estado_predio(guardar[0], guardar[1], guardar[2], guardar[3])
+	return guardar[0]
 
 
 def bucle_predio():
 	while True:
-		sleep(2)
 		try:
 			refrescar_predio()
 		except Exception as error:
 			print("No se pudo actualizar el predio", error)
+		sleep(2)
 
 
 def reiniciar_conteo():
@@ -664,11 +713,15 @@ def apartar_base(path):
 			print("No se pudo apartar la base " + origen, error)
 
 
+LECTURA_OCUPADA = object()
+
+
 def conectar_archivo(path):
 	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	con = sqlite3.connect(path, timeout=5, isolation_level=None)
+	con = sqlite3.connect(path, timeout=1, isolation_level=None)
 	con.execute("PRAGMA journal_mode=WAL")
 	con.execute("PRAGMA synchronous=FULL")
+	con.execute("PRAGMA busy_timeout=1000")
 	return con
 
 
@@ -676,9 +729,12 @@ def leer_tabla_contadores(path):
 	if not path or not os.path.isfile(path):
 		return None
 	try:
-		con = sqlite3.connect(path, timeout=5)
-	except sqlite3.Error:
-		return None
+		con = sqlite3.connect(path, timeout=1)
+		con.execute("PRAGMA busy_timeout=1000")
+	except sqlite3.Error as error:
+		if base_corrupta(error):
+			return None
+		return LECTURA_OCUPADA
 	try:
 		existe = con.execute(
 			"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'contadores'"
@@ -691,8 +747,10 @@ def leer_tabla_contadores(path):
 		if not fila:
 			return None
 		return {campo: int(fila[indice]) for indice, campo in enumerate(CAMPOS_CONTADOR)}
-	except sqlite3.Error:
-		return None
+	except sqlite3.Error as error:
+		if base_corrupta(error):
+			return None
+		return LECTURA_OCUPADA
 	finally:
 		con.close()
 
@@ -752,69 +810,20 @@ def guardar_contadores(snapshot):
 		print("No se pudo respaldar el contador en la base anterior", error)
 
 
-def leer_contadores_para_importar(path, campos):
-	try:
-		with open(path, "rb") as handle:
-			crudo = handle.read()
-	except FileNotFoundError:
-		return {campo: 0 for campo in campos}, False
-	texto = crudo.decode("utf-8", "replace")
-	if not texto.strip():
-		return {campo: 0 for campo in campos}, False
-	valores = {}
-	for campo in campos:
-		label = campo + ": "
-		try:
-			start = texto.index(label) + len(label)
-			end = texto.index("$$", start)
-			valores[campo] = int(texto[start:end].strip())
-		except (ValueError, IndexError):
-			valores[campo] = None
-	for campo in campos:
-		if campo.endswith("_Predio"):
-			if valores[campo] is None:
-				valores[campo] = 0
-			continue
-		if valores[campo] is None:
-			print("Contador danado, la puerta sigue contando: " + path)
-			return {campo: 0 for campo in campos}, True
-	return valores, False
-
-
-def valores_txt_contadores():
-	valores = {}
-	corruptos = []
-	for path, campos in ((ENTRADAS_PE, CAMPOS_PE), (ENTRADAS_PS, CAMPOS_PS)):
-		leidos, corrupto = leer_contadores_para_importar(path, campos)
-		valores.update(leidos)
-		if corrupto:
-			corruptos.append(path)
-	return valores, corruptos
-
-
-def apartar_corruptos(rutas):
-	for path in rutas:
-		destino = path + ".corrupto"
-		if os.path.exists(destino):
-			destino = path + ".corrupto." + str(int(time.time()))
-		try:
-			os.replace(path, destino)
-			print("Contador danado apartado en " + destino)
-		except OSError as error:
-			print("No se pudo apartar el contador danado " + path, error)
-
-
 def leer_valores_iniciales():
 	vivos = leer_tabla_contadores(CONTADORES_PATH)
+	if vivos is LECTURA_OCUPADA:
+		raise sqlite3.OperationalError("contadores ocupados")
 	if vivos is not None:
-		return vivos, []
+		return vivos
 	if os.path.abspath(DB_PATH) != os.path.abspath(CONTADORES_PATH):
 		previos = leer_tabla_contadores(DB_PATH)
+		if previos is LECTURA_OCUPADA:
+			raise sqlite3.OperationalError("contadores ocupados")
 		if previos is not None:
 			print("Contadores recuperados desde la base anterior")
-			return previos, []
-	valores, corruptos = valores_txt_contadores()
-	return valores, corruptos
+			return previos
+	return {campo: 0 for campo in CAMPOS_CONTADOR}
 
 
 def asegurar_contadores():
@@ -823,10 +832,15 @@ def asegurar_contadores():
 		if contadores_cargados:
 			return
 		try:
-			valores, corruptos = leer_valores_iniciales()
+			valores = leer_valores_iniciales()
+		except sqlite3.OperationalError as error:
+			print("Contadores ocupados, se reintenta sin borrar el total", error)
+			aviso_contadores.set()
+			return
 		except Exception as error:
 			print("No se pudieron leer los contadores", error)
-			valores, corruptos = {campo: 0 for campo in CAMPOS_CONTADOR}, []
+			aviso_contadores.set()
+			return
 		with contador_lock:
 			if contadores_cargados:
 				return
@@ -841,8 +855,6 @@ def asegurar_contadores():
 		except Exception as error:
 			print("No se pudo guardar el contador", error)
 			aviso_contadores.set()
-		else:
-			apartar_corruptos(corruptos)
 		with contador_lock:
 			if sum(contadores_pendientes.values()) == 0:
 				return
@@ -860,6 +872,7 @@ def asegurar_contadores():
 
 def preparar_contadores():
 	asegurar_contadores()
+	cargar_predio()
 
 
 def persistir_contadores():
@@ -1449,7 +1462,7 @@ def config_sos():
 	return config
 
 
-def conectar_mysql(database, conectar=None, importar=None, config=None):
+def conectar_mysql(database, conectar=None, importar=None, config=None, connect_timeout=5, read_timeout=8):
 	importar = importar or _import_original
 	if config is None:
 		config = config_chatbot()
@@ -1466,9 +1479,9 @@ def conectar_mysql(database, conectar=None, importar=None, config=None):
 		user=config["user"],
 		password=config["password"],
 		database=config["database"],
-		connect_timeout=5,
-		read_timeout=8,
-		write_timeout=8,
+		connect_timeout=connect_timeout,
+		read_timeout=read_timeout,
+		write_timeout=read_timeout,
 		autocommit=True,
 		charset="utf8mb4",
 	)
@@ -1866,10 +1879,6 @@ def iniciar():
 		preparar_contadores()
 	except Exception as error:
 		print("No se pudieron preparar los contadores", error)
-	try:
-		refrescar_predio()
-	except Exception as error:
-		print("No se pudo consultar el predio", error)
 	escritura_async = True
 	threading.Thread(target=bucle_contadores, daemon=True).start()
 	threading.Thread(target=bucle_predio, daemon=True).start()
