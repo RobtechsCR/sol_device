@@ -282,6 +282,7 @@ import pytz
 
 BASE_DIR = "/home/orangepi/Documents"
 DB_PATH = os.path.join(BASE_DIR, "backup.db")
+CONTADORES_PATH = os.path.join(BASE_DIR, "contadores.db")
 DEVICE_ID_PATH = os.path.join(BASE_DIR, "device_id.txt")
 GPS_FILE = os.path.join(BASE_DIR, "gps.txt")
 SERVER_STATUS = os.path.join(BASE_DIR, "serverstatus.txt")
@@ -368,17 +369,6 @@ def init_db():
 		con.close()
 
 
-def read_marked(path, label):
-	try:
-		with open(path, "r") as handle:
-			filedata = handle.read()
-		start = filedata.index(label) + len(label)
-		end = filedata.index("$$", start)
-		return int(filedata[start:end].strip())
-	except (OSError, ValueError):
-		return 0
-
-
 CAMPOS_CONTADOR = (
 	"GeneralEntradasPe",
 	"GeneralSalidasPe",
@@ -391,13 +381,21 @@ CAMPOS_CONTADOR = (
 )
 
 
-def leer_contadores_db():
-	if not os.path.isfile(DB_PATH):
+def base_corrupta(error):
+	texto = str(error).lower()
+	return "malformed" in texto or "not a database" in texto or "disk image" in texto
+
+
+def leer_tabla_contadores(path):
+	if not path or not os.path.isfile(path):
 		return None
 	try:
-		con = sqlite3.connect(DB_PATH, timeout=10)
-	except sqlite3.Error:
-		return None
+		con = sqlite3.connect(path, timeout=1)
+		con.execute("PRAGMA busy_timeout=1000")
+	except sqlite3.Error as error:
+		if base_corrupta(error):
+			return None
+		raise
 	try:
 		existe = con.execute(
 			"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'contadores'"
@@ -410,49 +408,99 @@ def leer_contadores_db():
 		if not fila:
 			return None
 		return {campo: int(fila[indice]) for indice, campo in enumerate(CAMPOS_CONTADOR)}
-	except sqlite3.Error:
-		return None
 	finally:
 		con.close()
 
 
-def leer_contador(campo, path, label):
+def leer_contadores_db():
+	ocupada = False
+	vistos = []
+	for path in (CONTADORES_PATH, DB_PATH):
+		if path in vistos:
+			continue
+		vistos.append(path)
+		try:
+			valores = leer_tabla_contadores(path)
+		except sqlite3.OperationalError:
+			ocupada = True
+			continue
+		if valores is not None:
+			return valores
+	if ocupada:
+		raise sqlite3.OperationalError("contadores ocupados")
+	return leer_txt_contadores()
+
+
+def leer_txt_contadores():
+	valores = {campo: 0 for campo in CAMPOS_CONTADOR}
+	encontrado = False
+	pares = (
+		(ENTRADAS_PE, (
+			"GeneralEntradasPe", "GeneralSalidasPe",
+			"GeneralEntradasPe_Predio", "GeneralSalidasPe_Predio",
+		)),
+		(ENTRADAS_PS, (
+			"GeneralEntradasPs", "GeneralSalidasPs",
+			"GeneralEntradasPs_Predio", "GeneralSalidasPs_Predio",
+		)),
+	)
+	for path, campos in pares:
+		try:
+			with open(path, "r", errors="replace") as handle:
+				texto = handle.read()
+		except OSError:
+			continue
+		for campo in campos:
+			label = campo + ": "
+			try:
+				start = texto.index(label) + len(label)
+				end = texto.index("$$", start)
+				valores[campo] = int(texto[start:end].strip())
+				encontrado = True
+			except (ValueError, IndexError):
+				continue
+	if not encontrado:
+		return None
+	return valores
+
+
+def leer_contador(campo):
 	valores = leer_contadores_db()
-	if valores is not None and campo in valores:
-		return valores[campo]
-	return read_marked(path, label)
+	if valores is None:
+		return 0
+	return valores[campo]
 
 
 def get_salidas_pe():
-	return leer_contador("GeneralSalidasPe", ENTRADAS_PE, "GeneralSalidasPe: ")
+	return leer_contador("GeneralSalidasPe")
 
 
 def get_salidas_ps():
-	return leer_contador("GeneralSalidasPs", ENTRADAS_PS, "GeneralSalidasPs: ")
+	return leer_contador("GeneralSalidasPs")
 
 
 def get_entradas_pe():
-	return leer_contador("GeneralEntradasPe", ENTRADAS_PE, "GeneralEntradasPe: ")
+	return leer_contador("GeneralEntradasPe")
 
 
 def get_entradas_ps():
-	return leer_contador("GeneralEntradasPs", ENTRADAS_PS, "GeneralEntradasPs: ")
+	return leer_contador("GeneralEntradasPs")
 
 
 def get_entradas_pe_predio():
-	return leer_contador("GeneralEntradasPe_Predio", ENTRADAS_PE, "GeneralEntradasPe_Predio: ")
+	return leer_contador("GeneralEntradasPe_Predio")
 
 
 def get_salidas_pe_predio():
-	return leer_contador("GeneralSalidasPe_Predio", ENTRADAS_PE, "GeneralSalidasPe_Predio: ")
+	return leer_contador("GeneralSalidasPe_Predio")
 
 
 def get_entradas_ps_predio():
-	return leer_contador("GeneralEntradasPs_Predio", ENTRADAS_PS, "GeneralEntradasPs_Predio: ")
+	return leer_contador("GeneralEntradasPs_Predio")
 
 
 def get_salidas_ps_predio():
-	return leer_contador("GeneralSalidasPs_Predio", ENTRADAS_PS, "GeneralSalidasPs_Predio: ")
+	return leer_contador("GeneralSalidasPs_Predio")
 
 
 def read_gps_field(prefix, end_at_comma):
