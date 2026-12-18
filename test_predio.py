@@ -422,9 +422,9 @@ class PredioTest(unittest.TestCase):
 		ahora = 1700000000
 		self.gps_en_momento("9.93606", "-84.2225", ahora)
 		self.sembrar(GeneralEntradasPe=10, GeneralSalidasPe=2)
-		for paso in (0, 5, 10):
-			self.gps_en_momento("9.93606", "-84.2225", ahora + paso)
-			gpio.refrescar_predio(consultar=lambda latitud, longitud: None, ahora=ahora + paso)
+		gpio.refrescar_predio(consultar=lambda latitud, longitud: None, ahora=ahora)
+		self.gps_en_momento("9.93606", "-84.2225", ahora + 5)
+		gpio.refrescar_predio(consultar=lambda latitud, longitud: None, ahora=ahora + 5)
 		self.assertEqual(gpio.predio_modo, "local")
 		self.assertTrue(gpio.en_predio())
 		gpio.incremeta_entrada_pe()
@@ -537,13 +537,15 @@ class PredioTest(unittest.TestCase):
 		self.assertFalse(webservice.es_en_predio_local(9.93, -84.08))
 		self.assertEqual(gpio.PUNTOS_PREDIO, webservice.PUNTOS_PREDIO)
 
-	def gps_en_momento(self, latitud, longitud, momento):
+	def gps_en_momento(self, latitud, longitud, momento, velocidad="0.05"):
 		self.escribir(
 			gpio.GPS_FILE,
-			"Latitud:%s,Longitud: %s,Velocidad: 0.05\nFix:%d" % (latitud, longitud, int(momento)),
+			"Latitud:%s,Longitud: %s,Velocidad: %s\nFix:%d" % (
+				latitud, longitud, velocidad, int(momento),
+			),
 		)
 
-	def test_tres_fallos_dejan_el_predio_en_local(self):
+	def test_sin_servidor_el_predio_local_sigue_cada_5_segundos(self):
 		ahora = 1700000000
 		self.gps_en_momento("9.93606", "-84.2225", ahora)
 		self.sembrar(GeneralEntradasPe=10, GeneralSalidasPe=2)
@@ -554,38 +556,89 @@ class PredioTest(unittest.TestCase):
 			return None
 
 		gpio.refrescar_predio(consultar=consultar, ahora=ahora)
+		self.assertEqual(len(llamadas), 1)
+		self.assertEqual(gpio.predio_modo, "local")
+		self.assertTrue(gpio.en_predio())
+		self.gps_en_momento("9.93606", "-84.2225", ahora + 4)
+		gpio.refrescar_predio(consultar=consultar, ahora=ahora + 4)
+		self.assertEqual(len(llamadas), 1)
 		self.gps_en_momento("9.93606", "-84.2225", ahora + 5)
 		gpio.refrescar_predio(consultar=consultar, ahora=ahora + 5)
-		self.gps_en_momento("9.93606", "-84.2225", ahora + 10)
-		gpio.refrescar_predio(consultar=consultar, ahora=ahora + 10)
-		self.assertEqual(len(llamadas), 3)
-		self.assertEqual(gpio.predio_modo, "local")
+		self.assertEqual(len(llamadas), 1)
 		self.assertTrue(gpio.en_predio())
 		gpio.incremeta_entrada_pe()
 		self.assertEqual(webservice.get_entradas_pe(), 10)
 		self.assertEqual(webservice.get_entradas_pe_predio(), 1)
-		self.gps_en_momento("9.93606", "-84.2225", ahora + 11)
-		gpio.refrescar_predio(consultar=consultar, ahora=ahora + 11)
-		self.assertEqual(len(llamadas), 3)
-		recuperacion = ahora + 10 + 15 * 60
+		recuperacion = ahora + 15 * 60
 		self.gps_en_momento("9.93606", "-84.2225", recuperacion)
 		gpio.refrescar_predio(consultar=consultar, ahora=recuperacion)
-		self.assertEqual(len(llamadas), 4)
+		self.assertEqual(len(llamadas), 2)
 		self.assertEqual(gpio.predio_modo, "local")
+
+	def test_en_movimiento_el_servidor_se_consulta_cada_15_segundos(self):
+		ahora = 1700000000
+		self.gps_en_momento("9.93", "-84.08", ahora, "25")
+		llamadas = []
+
+		def consultar(latitud, longitud):
+			llamadas.append(ahora if not llamadas else None)
+			return False
+
+		gpio.refrescar_predio(consultar=consultar, ahora=ahora)
+		self.gps_en_momento("9.93", "-84.08", ahora + 14, "25")
+		gpio.refrescar_predio(consultar=consultar, ahora=ahora + 14)
+		self.assertEqual(len(llamadas), 1)
+		self.assertEqual(gpio.predio_modo, "servidor")
+		self.gps_en_momento("9.93", "-84.08", ahora + 15, "25")
+		gpio.refrescar_predio(consultar=consultar, ahora=ahora + 15)
+		self.assertEqual(len(llamadas), 2)
+
+	def test_detenido_el_servidor_se_consulta_cada_60_segundos(self):
+		ahora = 1700000000
+		self.gps_en_momento("9.93", "-84.08", ahora, "10")
+		llamadas = []
+
+		def consultar(latitud, longitud):
+			llamadas.append(1)
+			return False
+
+		gpio.refrescar_predio(consultar=consultar, ahora=ahora)
+		self.gps_en_momento("9.93", "-84.08", ahora + 15, "10")
+		gpio.refrescar_predio(consultar=consultar, ahora=ahora + 15)
+		self.assertEqual(len(llamadas), 1)
+		self.gps_en_momento("9.93", "-84.08", ahora + 60, "0")
+		gpio.refrescar_predio(consultar=consultar, ahora=ahora + 60)
+		self.assertEqual(len(llamadas), 2)
+		self.assertEqual(gpio.predio_modo, "servidor")
+
+	def test_al_acelerar_la_consulta_no_espera_el_minuto(self):
+		ahora = 1700000000
+		self.gps_en_momento("9.93", "-84.08", ahora, "0")
+		llamadas = []
+
+		def consultar(latitud, longitud):
+			llamadas.append(1)
+			return True
+
+		gpio.refrescar_predio(consultar=consultar, ahora=ahora)
+		self.gps_en_momento("9.93", "-84.08", ahora + 15, "11")
+		gpio.refrescar_predio(consultar=consultar, ahora=ahora + 15)
+		self.assertEqual(len(llamadas), 2)
 
 	def test_un_dato_del_servidor_vuelve_al_ciclo_inicial(self):
 		ahora = 1700000000
-		self.gps_en_momento("9.93606", "-84.2225", ahora)
+		self.gps_en_momento("9.93606", "-84.2225", ahora, "30")
 		gpio.predio_modo = "local"
-		gpio.predio_fallos = 3
 		gpio.predio_proximo_servidor = ahora
 		gpio.refrescar_predio(consultar=lambda latitud, longitud: False, ahora=ahora)
 		self.assertEqual(gpio.predio_modo, "servidor")
-		self.assertEqual(gpio.predio_fallos, 0)
 		self.assertFalse(gpio.en_predio())
 		gpio.refrescar_predio(consultar=lambda latitud, longitud: None, ahora=ahora + 1)
-		self.assertEqual(gpio.predio_fallos, 1)
 		self.assertEqual(gpio.predio_modo, "servidor")
+		self.assertFalse(gpio.en_predio())
+		self.gps_en_momento("9.93606", "-84.2225", ahora + 15, "30")
+		gpio.refrescar_predio(consultar=lambda latitud, longitud: None, ahora=ahora + 15)
+		self.assertEqual(gpio.predio_modo, "local")
 		self.assertTrue(gpio.en_predio())
 
 	def test_sin_servidor_el_webservice_guarda_el_predio_local(self):

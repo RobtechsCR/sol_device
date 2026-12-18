@@ -308,8 +308,10 @@ PUNTOS_PREDIO = (
 	(9.936817, -84.222903, 100),
 	(9.936501, -84.222180, 90),
 )
-REINTENTOS_PREDIO = 3
-ESPERA_REINTENTO_PREDIO_S = 5
+UMBRAL_VELOCIDAD_PREDIO = 10.0
+INTERVALO_PREDIO_RAPIDO_S = 15
+INTERVALO_PREDIO_LENTO_S = 60
+INTERVALO_PREDIO_LOCAL_S = 5
 PAUSA_SERVIDOR_PREDIO_S = 15 * 60
 SQL_PREDIO = "SELECT esEnPredio(%s, %s)"
 UNIDAD_FILE = os.path.join(BASE_DIR, "unidad_srv.txt")
@@ -364,8 +366,8 @@ predio_lat = None
 predio_lon = None
 predio_epoch = 0.0
 predio_modo = "servidor"
-predio_fallos = 0
-predio_proximo_intento = 0.0
+predio_ultimo_servidor = 0.0
+predio_proximo_local = 0.0
 predio_proximo_servidor = 0.0
 wiringpi = None
 VENTANA_VALIDACION_MS = 2000
@@ -565,7 +567,32 @@ def leer_punto_gps(ahora=None):
 	ahora = time.time() if ahora is None else ahora
 	if epoch is None or not (0 <= ahora - epoch <= EDAD_FIX_RECIENTE):
 		return None
-	return latitud, longitud
+	return latitud, longitud, extraer_velocidad_gps(texto)
+
+
+def extraer_velocidad_gps(texto):
+	marca = "Velocidad: "
+	if marca not in texto:
+		return None
+	try:
+		inicio = texto.index(marca) + len(marca)
+		token = texto[inicio:].splitlines()[0].split(",")[0].strip()
+		velocidad = float(token)
+	except (ValueError, IndexError):
+		return None
+	if velocidad != velocidad:
+		return None
+	return velocidad
+
+
+def intervalo_servidor_predio(velocidad):
+	try:
+		velocidad = float(velocidad)
+	except (TypeError, ValueError):
+		return INTERVALO_PREDIO_LENTO_S
+	if velocidad != velocidad or velocidad <= UMBRAL_VELOCIDAD_PREDIO:
+		return INTERVALO_PREDIO_LENTO_S
+	return INTERVALO_PREDIO_RAPIDO_S
 
 
 def consultar_es_en_predio(latitud, longitud, conectar=None):
@@ -673,34 +700,39 @@ def anotar_predio(estado, latitud, longitud, ahora, origen):
 	return bool(estado)
 
 
-def usar_servidor_predio(ahora):
+def usar_servidor_predio(ahora, velocidad):
 	with predio_lock:
 		if predio_modo == "local":
 			return ahora >= predio_proximo_servidor
-		return ahora >= predio_proximo_intento
+		return ahora >= predio_ultimo_servidor + intervalo_servidor_predio(velocidad)
 
 
 def aceptar_servidor_predio(ahora):
-	global predio_fallos, predio_modo, predio_proximo_intento, predio_proximo_servidor
+	global predio_modo, predio_ultimo_servidor, predio_proximo_local, predio_proximo_servidor
 	with predio_lock:
-		predio_fallos = 0
 		predio_modo = "servidor"
-		predio_proximo_intento = ahora
+		predio_ultimo_servidor = ahora
+		predio_proximo_local = 0.0
 		predio_proximo_servidor = 0.0
 
 
-def registrar_fallo_predio(ahora):
-	global predio_fallos, predio_modo, predio_proximo_intento, predio_proximo_servidor
+def entrar_local_predio(ahora):
+	global predio_modo, predio_proximo_local, predio_proximo_servidor
 	with predio_lock:
-		predio_fallos += 1
-		if predio_fallos >= REINTENTOS_PREDIO:
-			if predio_modo != "local":
-				print("Predio local")
-			predio_modo = "local"
-			predio_proximo_servidor = ahora + PAUSA_SERVIDOR_PREDIO_S
-			predio_proximo_intento = predio_proximo_servidor
-		else:
-			predio_proximo_intento = ahora + ESPERA_REINTENTO_PREDIO_S
+		if predio_modo != "local":
+			print("Predio local")
+		predio_modo = "local"
+		predio_proximo_servidor = ahora + PAUSA_SERVIDOR_PREDIO_S
+		predio_proximo_local = ahora + INTERVALO_PREDIO_LOCAL_S
+
+
+def aplicar_predio_local(latitud, longitud, ahora):
+	global predio_proximo_local
+	with predio_lock:
+		predio_proximo_local = ahora + INTERVALO_PREDIO_LOCAL_S
+	return anotar_predio(
+		es_en_predio_local(latitud, longitud), latitud, longitud, ahora, "local",
+	)
 
 
 def refrescar_predio(consultar=None, ahora=None):
@@ -708,11 +740,12 @@ def refrescar_predio(consultar=None, ahora=None):
 	punto = leer_punto_gps(ahora)
 	if punto is None:
 		return en_predio()
+	latitud, longitud, velocidad = punto
 	consultar = consultar or consultar_es_en_predio
-	if usar_servidor_predio(ahora):
+	if usar_servidor_predio(ahora, velocidad):
 		estado = None
 		try:
-			estado = consultar(punto[0], punto[1])
+			estado = consultar(latitud, longitud)
 		except Exception as error:
 			print("No se pudo consultar el predio", error)
 			estado = None
@@ -720,11 +753,14 @@ def refrescar_predio(consultar=None, ahora=None):
 			estado = interpretar_predio(estado)
 		if isinstance(estado, bool):
 			aceptar_servidor_predio(ahora)
-			return anotar_predio(estado, punto[0], punto[1], ahora, "servidor")
-		registrar_fallo_predio(ahora)
-	return anotar_predio(
-		es_en_predio_local(punto[0], punto[1]), punto[0], punto[1], ahora, "local",
-	)
+			return anotar_predio(estado, latitud, longitud, ahora, "servidor")
+		entrar_local_predio(ahora)
+		return anotar_predio(
+			es_en_predio_local(latitud, longitud), latitud, longitud, ahora, "local",
+		)
+	if predio_modo == "local" and ahora >= predio_proximo_local:
+		return aplicar_predio_local(latitud, longitud, ahora)
+	return en_predio()
 
 
 def bucle_predio():
@@ -733,13 +769,13 @@ def bucle_predio():
 			refrescar_predio()
 		except Exception as error:
 			print("No se pudo actualizar el predio", error)
-		sleep(2)
+		sleep(1)
 
 
 def reiniciar_conteo():
 	global contadores_cargados, contadores_generacion, escritura_async
 	global predio_activo, predio_consultado, predio_lat, predio_lon, predio_epoch
-	global predio_modo, predio_fallos, predio_proximo_intento, predio_proximo_servidor
+	global predio_modo, predio_ultimo_servidor, predio_proximo_local, predio_proximo_servidor
 	with contador_lock:
 		for campo in CAMPOS_CONTADOR:
 			contadores_mem[campo] = 0
@@ -755,8 +791,8 @@ def reiniciar_conteo():
 		predio_lon = None
 		predio_epoch = 0.0
 		predio_modo = "servidor"
-		predio_fallos = 0
-		predio_proximo_intento = 0.0
+		predio_ultimo_servidor = 0.0
+		predio_proximo_local = 0.0
 		predio_proximo_servidor = 0.0
 
 
