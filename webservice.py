@@ -969,7 +969,6 @@ def main():
 	print("Device Id:" + device_id())
 	last_check = None
 	last_send = None
-	last_predio = None
 	last_fecha_ok = None
 	last_fecha_try = None
 	while True:
@@ -992,13 +991,6 @@ def main():
 				print(error)
 				reset_client()
 			last_check = time.monotonic()
-		now = time.monotonic()
-		if last_predio is None or now - last_predio >= 10:
-			try:
-				actualizar_predio()
-			except Exception as error:
-				print("No se pudo consultar el predio", error)
-			last_predio = time.monotonic()
 		now = time.monotonic()
 		if last_send is None or now - last_send >= 15:
 			send_data_srv()
