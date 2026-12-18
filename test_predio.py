@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from decimal import Decimal
 
 import gpio
 import sql
@@ -14,13 +15,13 @@ class PredioTest(unittest.TestCase):
 		self.directory = tempfile.mkdtemp()
 		self.original = {}
 		for module, names in (
-			(gpio, ("ENTRADAS_PE", "ENTRADAS_PS", "PREDIO_FILE", "DB_PATH")),
+			(gpio, ("ENTRADAS_PE", "ENTRADAS_PS", "PREDIO_FILE", "DB_PATH", "CONTADORES_PATH", "GPS_FILE")),
 			(webservice, (
 				"ENTRADAS_PE", "ENTRADAS_PS", "PREDIO_FILE", "GPS_FILE", "KM_FILE",
-				"DEVICE_ID_PATH", "DB_CONFIG_FILE", "DB_PATH",
+				"DEVICE_ID_PATH", "DB_CONFIG_FILE", "DB_PATH", "CONTADORES_PATH",
 			)),
 			(sql, (
-				"BASE_DIR", "DB_PATH", "ENTRADAS_PE", "ENTRADAS_PS", "GPS_FILE",
+				"BASE_DIR", "DB_PATH", "CONTADORES_PATH", "ENTRADAS_PE", "ENTRADAS_PS", "GPS_FILE",
 				"SERVER_STATUS", "DEVICE_ID_PATH",
 			)),
 		):
@@ -30,16 +31,21 @@ class PredioTest(unittest.TestCase):
 		gpio.ENTRADAS_PS = os.path.join(self.directory, "ps.txt")
 		gpio.PREDIO_FILE = os.path.join(self.directory, "en_predio.txt")
 		gpio.DB_PATH = os.path.join(self.directory, "backup.db")
+		gpio.CONTADORES_PATH = os.path.join(self.directory, "contadores.db")
+		gpio.GPS_FILE = os.path.join(self.directory, "gps_gpio.txt")
+		gpio.reiniciar_conteo()
 		webservice.ENTRADAS_PE = gpio.ENTRADAS_PE
 		webservice.ENTRADAS_PS = gpio.ENTRADAS_PS
 		webservice.PREDIO_FILE = gpio.PREDIO_FILE
 		webservice.DB_PATH = gpio.DB_PATH
+		webservice.CONTADORES_PATH = gpio.CONTADORES_PATH
 		webservice.GPS_FILE = os.path.join(self.directory, "gps.txt")
 		webservice.KM_FILE = os.path.join(self.directory, "km.txt")
 		webservice.DEVICE_ID_PATH = os.path.join(self.directory, "device_id.txt")
 		webservice.DB_CONFIG_FILE = os.path.join(self.directory, "sos_db.txt")
 		sql.BASE_DIR = self.directory
 		sql.DB_PATH = gpio.DB_PATH
+		sql.CONTADORES_PATH = gpio.CONTADORES_PATH
 		sql.ENTRADAS_PE = gpio.ENTRADAS_PE
 		sql.ENTRADAS_PS = gpio.ENTRADAS_PS
 		sql.GPS_FILE = webservice.GPS_FILE
@@ -47,8 +53,17 @@ class PredioTest(unittest.TestCase):
 		sql.DEVICE_ID_PATH = webservice.DEVICE_ID_PATH
 
 	def tearDown(self):
+		gpio.reiniciar_conteo()
 		for (module, name), value in self.original.items():
 			setattr(module, name, value)
+
+	def gps_en(self, latitud, longitud, edad=0):
+		self.escribir(
+			gpio.GPS_FILE,
+			"Latitud:%s,Longitud: %s,Velocidad: 0.05\nFix:%d" % (
+				latitud, longitud, int(time.time()) - edad,
+			),
+		)
 
 	def escribir(self, path, data):
 		with open(path, "w") as handle:
@@ -65,11 +80,17 @@ class PredioTest(unittest.TestCase):
 		)
 
 	def test_cero_y_uno_del_servidor(self):
-		self.assertFalse(webservice.interpretar_predio(0))
-		self.assertTrue(webservice.interpretar_predio(1))
-		self.assertTrue(webservice.interpretar_predio("1"))
-		self.assertIsNone(webservice.interpretar_predio(None))
-		self.assertIsNone(webservice.interpretar_predio("x"))
+		for interpretar in (webservice.interpretar_predio, gpio.interpretar_predio):
+			self.assertFalse(interpretar(0))
+			self.assertTrue(interpretar(1))
+			self.assertTrue(interpretar("1"))
+			self.assertTrue(interpretar("1.0"))
+			self.assertTrue(interpretar(Decimal("1.0")))
+			self.assertTrue(interpretar(b"\x01"))
+			self.assertFalse(interpretar(b"\x00"))
+			self.assertFalse(interpretar(Decimal("0")))
+			self.assertIsNone(interpretar(None))
+			self.assertIsNone(interpretar("x"))
 
 	def test_sin_coordenadas_no_cambia_el_estado(self):
 		self.escribir(webservice.GPS_FILE, "Sin conexion con gps")
@@ -244,14 +265,18 @@ class PredioTest(unittest.TestCase):
 		self.assertEqual(webservice.get_salidas_pe(), 3)
 		self.assertFalse(os.path.exists(gpio.ENTRADAS_PE + ".corrupto"))
 
-	def test_una_base_danada_no_tumba_la_lectura_del_txt(self):
+	def test_una_base_danada_continua_por_el_valor_anterior(self):
 		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 4$$GeneralSalidasPe: 2$$")
-		with open(gpio.DB_PATH, "w") as handle:
-			handle.write("esto no es sqlite")
-		with self.assertRaises(sqlite3.DatabaseError):
-			gpio.preparar_contadores()
+		gpio.preparar_contadores()
 		self.assertEqual(webservice.get_entradas_pe(), 4)
-		self.assertEqual(sql.get_entradas_pe(), 4)
+		with open(gpio.CONTADORES_PATH, "w") as handle:
+			handle.write("esto no es sqlite")
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 0$$GeneralSalidasPe: 0$$")
+		gpio.contadores_cargados = False
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 5)
+		self.assertEqual(sql.get_entradas_pe(), 5)
+		self.assertEqual(gpio.contadores_mem["GeneralEntradasPe"], 5)
 
 	def test_sin_txt_la_primera_marca_queda_en_uno(self):
 		gpio.incremeta_salidas_ps()
@@ -312,6 +337,114 @@ class PredioTest(unittest.TestCase):
 		self.assertEqual(llamadas[0][2], "9.93")
 		self.assertEqual(llamadas[0][3], "-84.08")
 		self.assertEqual(llamadas[0][4], "12.5")
+
+	def test_coordenada_en_predio_no_cuenta_en_carretera(self):
+		self.escribir(gpio.PREDIO_FILE, "0\n")
+		self.gps_en("9.93606", "-84.2225")
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 63278$$GeneralSalidasPe: 23736$$")
+		llamadas = []
+
+		def consultar(latitud, longitud):
+			llamadas.append((latitud, longitud))
+			return Decimal("1.0")
+
+		gpio.refrescar_predio(consultar=consultar)
+		gpio.incremeta_entrada_pe()
+		gpio.incremeta_salidas_pe()
+		self.assertEqual(llamadas, [(float("9.93606"), float("-84.2225"))])
+		self.assertEqual(webservice.get_entradas_pe(), 63278)
+		self.assertEqual(webservice.get_salidas_pe(), 23736)
+		self.assertEqual(webservice.get_entradas_pe_predio(), 1)
+		self.assertEqual(webservice.get_salidas_pe_predio(), 1)
+		self.escribir(gpio.PREDIO_FILE, "0\n")
+		gpio.incremeta_entrada_ps()
+		self.assertEqual(webservice.get_entradas_ps(), 0)
+		self.assertEqual(webservice.get_entradas_ps_predio(), 1)
+
+	def test_una_consulta_en_cero_sigue_en_carretera(self):
+		self.escribir(gpio.PREDIO_FILE, "1\n")
+		self.gps_en("9.93", "-84.08")
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 4$$GeneralSalidasPe: 2$$")
+		gpio.refrescar_predio(consultar=lambda latitud, longitud: False)
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 5)
+		self.assertEqual(webservice.get_entradas_pe_predio(), 0)
+
+	def test_si_la_consulta_falla_se_queda_en_el_predio(self):
+		self.gps_en("9.93606", "-84.2225")
+		gpio.refrescar_predio(consultar=lambda latitud, longitud: b"\x01")
+		self.assertTrue(gpio.en_predio())
+		gpio.refrescar_predio(consultar=lambda latitud, longitud: None)
+		self.assertTrue(gpio.en_predio())
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 4$$GeneralSalidasPe: 2$$")
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 4)
+		self.assertEqual(webservice.get_entradas_pe_predio(), 1)
+
+	def test_esEnPredio_recibe_latitud_y_longitud(self):
+		vistos = []
+
+		class Cursor:
+			def execute(self, sql, params):
+				vistos.append(params)
+
+			def fetchone(self):
+				return (b"\x01",)
+
+		class Conexion:
+			def cursor(self):
+				return Cursor()
+
+			def close(self):
+				pass
+
+		original = gpio.config_chatbot
+		gpio.config_chatbot = lambda: {
+			"host": "127.0.0.1", "port": 3306, "user": "prueba",
+			"password": "prueba", "database": "sos",
+		}
+		try:
+			estado = gpio.consultar_es_en_predio(9.93606, -84.2225, conectar=lambda config: Conexion())
+		finally:
+			gpio.config_chatbot = original
+		self.assertTrue(estado)
+		self.assertEqual(vistos, [(9.93606, -84.2225)])
+		self.assertEqual(gpio.SQL_PREDIO, "SELECT esEnPredio(%s, %s)")
+
+	def test_un_fallo_al_guardar_no_pierde_la_marca(self):
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 10$$GeneralSalidasPe: 1$$")
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(gpio.contadores_mem["GeneralEntradasPe"], 11)
+		gpio.escritura_async = True
+		original = gpio.guardar_contadores
+
+		def falla(snapshot):
+			raise sqlite3.OperationalError("database is locked")
+
+		gpio.guardar_contadores = falla
+		try:
+			gpio.publicar_marca("pe", ("entrada", 120))
+			self.assertEqual(gpio.contadores_mem["GeneralEntradasPe"], 12)
+			with self.assertRaises(sqlite3.OperationalError):
+				gpio.persistir_contadores()
+		finally:
+			gpio.guardar_contadores = original
+			gpio.escritura_async = False
+		gpio.persistir_contadores()
+		self.assertEqual(webservice.get_entradas_pe(), 12)
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 13)
+
+	def test_la_base_anterior_gana_sobre_un_txt_en_cero(self):
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 40$$GeneralSalidasPe: 3$$")
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 41)
+		os.remove(gpio.CONTADORES_PATH)
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 0$$GeneralSalidasPe: 0$$")
+		gpio.contadores_cargados = False
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 42)
+		self.assertEqual(gpio.contadores_mem["GeneralSalidasPe"], 3)
 
 	def test_un_gps_viejo_no_se_lee_como_posicion_actual(self):
 		self.escribir(sql.GPS_FILE, "Latitud:9.93,Longitud: -84.08,Velocidad: 40\nFix:%d" % (int(time.time()) - 7200))

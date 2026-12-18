@@ -282,6 +282,7 @@ import pytz
 
 BASE_DIR = "/home/orangepi/Documents"
 DB_PATH = os.path.join(BASE_DIR, "backup.db")
+CONTADORES_PATH = os.path.join(BASE_DIR, "contadores.db")
 DEVICE_ID_PATH = os.path.join(BASE_DIR, "device_id.txt")
 GPS_FILE = os.path.join(BASE_DIR, "gps.txt")
 SERVER_STATUS = os.path.join(BASE_DIR, "serverstatus.txt")
@@ -391,11 +392,11 @@ CAMPOS_CONTADOR = (
 )
 
 
-def leer_contadores_db():
-	if not os.path.isfile(DB_PATH):
+def leer_tabla_contadores(path):
+	if not path or not os.path.isfile(path):
 		return None
 	try:
-		con = sqlite3.connect(DB_PATH, timeout=10)
+		con = sqlite3.connect(path, timeout=5)
 	except sqlite3.Error:
 		return None
 	try:
@@ -414,6 +415,18 @@ def leer_contadores_db():
 		return None
 	finally:
 		con.close()
+
+
+def leer_contadores_db():
+	vistos = []
+	for path in (CONTADORES_PATH, DB_PATH):
+		if path in vistos:
+			continue
+		vistos.append(path)
+		valores = leer_tabla_contadores(path)
+		if valores is not None:
+			return valores
+	return None
 
 
 def leer_contador(campo, path, label):

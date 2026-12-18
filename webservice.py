@@ -297,6 +297,7 @@ UNIDAD_FILE = os.path.join(BASE_DIR, "unidad_srv.txt")
 ENTRADAS_PE = os.path.join(BASE_DIR, "data_barras_entradas_pe.txt")
 ENTRADAS_PS = os.path.join(BASE_DIR, "data_barras_entradas_ps.txt")
 DB_PATH = os.path.join(BASE_DIR, "backup.db")
+CONTADORES_PATH = os.path.join(BASE_DIR, "contadores.db")
 CAMPOS_CONTADOR = (
 	"GeneralEntradasPe",
 	"GeneralSalidasPe",
@@ -476,11 +477,11 @@ def read_marked(path, label):
 		return 0
 
 
-def leer_contadores_db():
-	if not os.path.isfile(DB_PATH):
+def leer_tabla_contadores(path):
+	if not path or not os.path.isfile(path):
 		return None
 	try:
-		con = sqlite3.connect(DB_PATH, timeout=10)
+		con = sqlite3.connect(path, timeout=5)
 	except sqlite3.Error:
 		return None
 	try:
@@ -499,6 +500,18 @@ def leer_contadores_db():
 		return None
 	finally:
 		con.close()
+
+
+def leer_contadores_db():
+	vistos = []
+	for path in (CONTADORES_PATH, DB_PATH):
+		if path in vistos:
+			continue
+		vistos.append(path)
+		valores = leer_tabla_contadores(path)
+		if valores is not None:
+			return valores
+	return None
 
 
 def leer_contador(campo, path, label):
@@ -596,14 +609,47 @@ def interpretar_predio(value):
 		return None
 	if isinstance(value, bool):
 		return value
+	if isinstance(value, (bytes, bytearray, memoryview)):
+		crudo = bytes(value).strip()
+		if crudo in (b"\x01", b"1"):
+			return True
+		if crudo in (b"\x00", b"0", b""):
+			return False
+		if crudo and len(crudo) <= 8:
+			if int.from_bytes(crudo, "little") == 1 or int.from_bytes(crudo, "big") == 1:
+				return True
+			if int.from_bytes(crudo, "little") == 0 and int.from_bytes(crudo, "big") == 0:
+				return False
+		try:
+			value = crudo.decode("ascii")
+		except UnicodeDecodeError:
+			return None
+	try:
+		from decimal import Decimal
+		if isinstance(value, Decimal):
+			return value == 1
+	except Exception:
+		pass
 	if isinstance(value, (int, float)):
-		return int(value) == 1
+		try:
+			numero = float(value)
+		except (TypeError, ValueError):
+			return None
+		if numero != numero:
+			return None
+		return numero == 1.0
 	text = str(value).strip()
-	if text in ("1", "True", "true"):
+	if text in ("True", "true"):
 		return True
-	if text in ("0", "False", "false"):
+	if text in ("False", "false"):
 		return False
-	return None
+	try:
+		numero = float(text)
+	except (TypeError, ValueError):
+		return None
+	if numero != numero:
+		return None
+	return numero == 1.0
 
 
 def leer_gps():
@@ -671,7 +717,7 @@ def consultar_predio():
 	connection = connect_mysql()
 	try:
 		with connection.cursor() as cursor:
-			cursor.execute(SQL_PREDIO, coords)
+			cursor.execute(SQL_PREDIO, (float(coords[0]), float(coords[1])))
 			row = cursor.fetchone()
 	finally:
 		connection.close()
