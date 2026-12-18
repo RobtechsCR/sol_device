@@ -521,7 +521,40 @@ def leer_contadores_db():
 			return valores
 	if ocupada:
 		raise sqlite3.OperationalError("contadores ocupados")
-	return None
+	return leer_txt_contadores()
+
+
+def leer_txt_contadores():
+	valores = {campo: 0 for campo in CAMPOS_CONTADOR}
+	encontrado = False
+	pares = (
+		(ENTRADAS_PE, (
+			"GeneralEntradasPe", "GeneralSalidasPe",
+			"GeneralEntradasPe_Predio", "GeneralSalidasPe_Predio",
+		)),
+		(ENTRADAS_PS, (
+			"GeneralEntradasPs", "GeneralSalidasPs",
+			"GeneralEntradasPs_Predio", "GeneralSalidasPs_Predio",
+		)),
+	)
+	for path, campos in pares:
+		try:
+			with open(path, "r", errors="replace") as handle:
+				texto = handle.read()
+		except OSError:
+			continue
+		for campo in campos:
+			label = campo + ": "
+			try:
+				start = texto.index(label) + len(label)
+				end = texto.index("$$", start)
+				valores[campo] = int(texto[start:end].strip())
+				encontrado = True
+			except (ValueError, IndexError):
+				continue
+	if not encontrado:
+		return None
+	return valores
 
 
 def leer_contador(campo):

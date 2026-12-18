@@ -268,6 +268,53 @@ class PredioTest(unittest.TestCase):
 		self.assertEqual(sql.get_entradas_pe(), 5)
 		self.assertEqual(gpio.contadores_mem["GeneralEntradasPe"], 5)
 
+	def test_sin_base_continua_por_el_archivo_anterior(self):
+		self.escribir(
+			gpio.ENTRADAS_PE,
+			"GeneralEntradasPe: 50$$GeneralSalidasPe: 7$$"
+			"GeneralEntradasPe_Predio: 1$$GeneralSalidasPe_Predio: 2$$",
+		)
+		self.escribir(
+			gpio.ENTRADAS_PS,
+			"GeneralEntradasPs: 3$$GeneralSalidasPs: 4$$"
+			"GeneralEntradasPs_Predio: 5$$GeneralSalidasPs_Predio: 6$$",
+		)
+		self.assertEqual(webservice.get_entradas_pe(), 50)
+		self.assertEqual(sql.get_salidas_ps(), 4)
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 51)
+		self.assertEqual(webservice.get_salidas_pe(), 7)
+		self.assertEqual(webservice.get_salidas_ps_predio(), 6)
+		self.escribir(gpio.ENTRADAS_PE, "GeneralEntradasPe: 0$$GeneralSalidasPe: 0$$")
+		gpio.contadores_cargados = False
+		for campo in gpio.CAMPOS_CONTADOR:
+			gpio.contadores_mem[campo] = 0
+		gpio.incremeta_entrada_pe()
+		self.assertEqual(webservice.get_entradas_pe(), 52)
+		self.assertEqual(webservice.get_salidas_pe(), 7)
+
+	def test_el_sensor_no_espera_la_base(self):
+		gpio.escritura_async = True
+		gpio.contadores_cargados = False
+		original = gpio.leer_tabla_contadores
+
+		def prohibido(path):
+			raise AssertionError("el sensor toco la base")
+
+		gpio.leer_tabla_contadores = prohibido
+		try:
+			gpio.incremeta_entrada_pe()
+			gpio.incremeta_salidas_pe()
+		finally:
+			gpio.leer_tabla_contadores = original
+			gpio.escritura_async = False
+		self.assertEqual(gpio.contadores_pendientes["GeneralEntradasPe"], 1)
+		self.assertEqual(gpio.contadores_pendientes["GeneralSalidasPe"], 1)
+		gpio.asegurar_contadores()
+		self.assertEqual(gpio.contadores_mem["GeneralEntradasPe"], 1)
+		self.assertEqual(gpio.contadores_mem["GeneralSalidasPe"], 1)
+		self.assertEqual(sum(gpio.contadores_pendientes.values()), 0)
+
 	def test_sin_txt_la_primera_marca_queda_en_uno(self):
 		gpio.incremeta_salidas_ps()
 		self.assertEqual(webservice.get_salidas_ps(), 1)

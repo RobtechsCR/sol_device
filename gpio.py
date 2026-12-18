@@ -889,7 +889,44 @@ def leer_valores_iniciales():
 		if previos is not None:
 			print("Contadores recuperados desde la base anterior")
 			return previos
+	texto = leer_txt_contadores()
+	if texto is not None:
+		print("Contadores recuperados desde el archivo anterior")
+		return texto
 	return {campo: 0 for campo in CAMPOS_CONTADOR}
+
+
+def leer_txt_contadores():
+	valores = {campo: 0 for campo in CAMPOS_CONTADOR}
+	encontrado = False
+	pares = (
+		(ENTRADAS_PE, (
+			"GeneralEntradasPe", "GeneralSalidasPe",
+			"GeneralEntradasPe_Predio", "GeneralSalidasPe_Predio",
+		)),
+		(ENTRADAS_PS, (
+			"GeneralEntradasPs", "GeneralSalidasPs",
+			"GeneralEntradasPs_Predio", "GeneralSalidasPs_Predio",
+		)),
+	)
+	for path, campos in pares:
+		try:
+			with open(path, "r", errors="replace") as handle:
+				texto = handle.read()
+		except OSError:
+			continue
+		for campo in campos:
+			label = campo + ": "
+			try:
+				start = texto.index(label) + len(label)
+				end = texto.index("$$", start)
+				valores[campo] = int(texto[start:end].strip())
+				encontrado = True
+			except (ValueError, IndexError):
+				continue
+	if not encontrado:
+		return None
+	return valores
 
 
 def asegurar_contadores():
@@ -972,6 +1009,15 @@ def incrementar_contador(normal, predio):
 	campo = predio if en_predio() else normal
 	if campo not in CAMPOS_CONTADOR:
 		print("Contador desconocido " + str(campo))
+		return
+	if escritura_async:
+		with contador_lock:
+			if not contadores_cargados:
+				contadores_pendientes[campo] += 1
+			else:
+				contadores_mem[campo] += 1
+				contadores_generacion += 1
+		aviso_contadores.set()
 		return
 	asegurar_contadores()
 	with contador_lock:
@@ -1961,14 +2007,6 @@ def iniciar():
 	ahora = tiempo_ms()
 	monitores["pe"] = nuevo_monitor(ahora)
 	monitores["ps"] = nuevo_monitor(ahora)
-	try:
-		actualizar_inversion()
-	except Exception as error:
-		print("No se pudo leer busesinvertidos", error)
-	try:
-		anunciar_inicio()
-	except Exception as error:
-		print("No se pudo avisar el arranque", error)
 	global evt_entradaspe, evt_salidaspe, evt_validadorpe, evt_bloqueope
 	global evt_entradasps, evt_salidasps, evt_validadorps, evt_bloqueops
 	global val_se, val_ss, val_sv, val_pe_bloqueo
@@ -2000,6 +2038,14 @@ def iniciar():
 	threading.Thread(target=getval_bloqueo_ps).start()
 	threading.Thread(target=vigilar_barras).start()
 	threading.Thread(target=vigilar_cierres).start()
+	try:
+		actualizar_inversion()
+	except Exception as error:
+		print("No se pudo leer busesinvertidos", error)
+	try:
+		anunciar_inicio()
+	except Exception as error:
+		print("No se pudo avisar el arranque", error)
 
 
 if __name__ == "__main__":
