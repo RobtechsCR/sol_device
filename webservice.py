@@ -315,6 +315,14 @@ SOS_DB_HOST = "45.32.7.136"
 SOS_DB_PORT = 3306
 SOS_DB_NAME = "sos"
 SQL_PREDIO = "SELECT esEnPredio(%s, %s)"
+PUNTOS_PREDIO = (
+	(9.904579, -84.127502, 30),
+	(9.904741, -84.127053, 60),
+	(9.904519, -84.126722, 50),
+	(9.904179, -84.126238, 45),
+	(9.936817, -84.222903, 100),
+	(9.936501, -84.222180, 90),
+)
 CALL_TRANSMISION = (
 	"CALL insertarTranmision_v5(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
@@ -712,6 +720,33 @@ def coordenadas_actuales():
 	return str(get_latitud()), str(get_longitud())
 
 
+def distancia_predio(lat1, lon1, lat2, lon2):
+	import math
+	p1 = math.radians(lat1)
+	p2 = math.radians(lat2)
+	dlon = math.radians(lon2 - lon1)
+	coseno = math.cos(p1) * math.cos(p2) * math.cos(dlon) + math.sin(p1) * math.sin(p2)
+	if coseno > 1.0:
+		coseno = 1.0
+	elif coseno < -1.0:
+		coseno = -1.0
+	return 6371000.0 * math.acos(coseno)
+
+
+def es_en_predio_local(latitud, longitud):
+	try:
+		latitud = float(latitud)
+		longitud = float(longitud)
+	except (TypeError, ValueError):
+		return False
+	if latitud != latitud or longitud != longitud:
+		return False
+	for lat, lon, margen in PUNTOS_PREDIO:
+		if distancia_predio(latitud, longitud, lat, lon) <= margen:
+			return True
+	return False
+
+
 def consultar_predio():
 	coords = coordenadas_actuales()
 	if coords is None:
@@ -780,14 +815,20 @@ def predio_guardado():
 
 
 def actualizar_predio():
-	estado = consultar_predio()
-	if estado is None:
-		return
 	coords = coordenadas_actuales()
 	if coords is None:
 		return
+	latitud = float(coords[0])
+	longitud = float(coords[1])
+	try:
+		estado = consultar_predio()
+	except Exception as error:
+		print("No se pudo consultar el predio", error)
+		estado = None
+	if estado is None:
+		estado = es_en_predio_local(latitud, longitud)
 	anterior = predio_guardado()
-	guardar_estado_predio(bool(estado), float(coords[0]), float(coords[1]), time.time())
+	guardar_estado_predio(bool(estado), latitud, longitud, time.time())
 	if anterior is None or anterior != bool(estado):
 		print("En predio " + ("1" if estado else "0"))
 
