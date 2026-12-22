@@ -59,11 +59,27 @@ apt_get() {
 				sleep 15
 				;;
 			*)
+				if [ "${1:-}" = "update" ] && repositorio_ajeno_sin_firma "$salida"; then
+					echo "Un repositorio ajeno no se pudo verificar. El instalador continua con los paquetes de Ubuntu."
+					return 0
+				fi
 				return "$codigo"
 				;;
 		esac
 	done
 	echo "apt siguio ocupado. Cuando termine la actualizacion de Ubuntu, ejecute de nuevo: sudo bash instalar.sh"
+	return 1
+}
+
+repositorio_ajeno_sin_firma() {
+	local salida="$1"
+	case "$salida" in
+		*"Reading package lists"*) ;;
+		*) return 1 ;;
+	esac
+	case "$salida" in
+		*"is not signed"*|*"NO_PUBKEY"*|*"GPG error"*) return 0 ;;
+	esac
 	return 1
 }
 
