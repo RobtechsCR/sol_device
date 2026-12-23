@@ -306,6 +306,7 @@ ultimo_fix_lon = None
 candidato_fix = None
 log_reciente = []
 proximo_intento_aviso = 0
+aviso_sin_fix_activo = False
 
 
 _temporales_limpiados = False
@@ -598,10 +599,19 @@ def asegurar_desde(texto, ahora):
 
 
 def aviso_sin_fix_pendiente():
-	return read_text(ruta_aviso()).strip() == "sin-fix"
+	global aviso_sin_fix_activo
+	if read_text(ruta_aviso()).strip() == "sin-fix":
+		aviso_sin_fix_activo = True
+		return True
+	if aviso_sin_fix_activo:
+		marcar_aviso_sin_fix()
+		return True
+	return False
 
 
 def marcar_aviso_sin_fix():
+	global aviso_sin_fix_activo
+	aviso_sin_fix_activo = True
 	try:
 		atomic_write(ruta_aviso(), "sin-fix\n")
 	except OSError as error:
@@ -609,6 +619,8 @@ def marcar_aviso_sin_fix():
 
 
 def olvidar_aviso():
+	global aviso_sin_fix_activo
+	aviso_sin_fix_activo = False
 	try:
 		os.unlink(ruta_aviso())
 	except OSError:
