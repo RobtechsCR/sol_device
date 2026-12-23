@@ -142,22 +142,112 @@ class PosicionGpsTest(unittest.TestCase):
 			enviados.append(mensaje)
 			return True
 
-		self.assertTrue(gps.vigilar_sin_fix(ahora, enviar))
+		def sin_aviso(unidad, conectar=None, importar=None):
+			return None
+
+		self.assertTrue(gps.vigilar_sin_fix(ahora, enviar, sin_aviso))
 		self.assertEqual(len(enviados), 1)
 		self.assertIn("Bus 457: gps sin fix desde", enviados[0])
 		self.assertIn("sin datos del puerto", enviados[0])
-		self.assertFalse(gps.vigilar_sin_fix(ahora + 7200, enviar))
+		self.assertIn("Aviso:sin-fix", self.texto())
+		self.assertIn("Fix:", self.texto())
+		self.assertFalse(gps.vigilar_sin_fix(ahora + 7200, enviar, sin_aviso))
 		self.assertEqual(len(enviados), 1)
 		os.unlink(gps.ruta_aviso())
-		self.assertFalse(gps.vigilar_sin_fix(ahora + 7201, enviar))
+		self.assertFalse(gps.vigilar_sin_fix(ahora + 7201, enviar, sin_aviso))
 		self.assertEqual(len(enviados), 1)
 		self.assertTrue(gps.aviso_sin_fix_pendiente())
-		self.assertTrue(gps.avisar_fix_recuperado(9.93, -84.08, ahora + 7300, enviar))
+		self.assertTrue(gps.avisar_fix_recuperado(9.93, -84.08, ahora + 7300, enviar, sin_aviso))
 		self.assertEqual(len(enviados), 2)
 		self.assertIn("Bus 457: gps con fix valido", enviados[1])
 		self.assertIn("9.93000,-84.08000", enviados[1])
-		self.assertFalse(gps.avisar_fix_recuperado(9.93, -84.08, ahora + 7400, enviar))
+		self.assertNotIn("Aviso:sin-fix", self.texto())
+		self.assertFalse(gps.avisar_fix_recuperado(9.93, -84.08, ahora + 7400, enviar, sin_aviso))
 		self.assertEqual(len(enviados), 2)
+
+	def test_no_repite_el_aviso_si_la_base_ya_lo_tiene(self):
+		ahora = 1700000000
+		gps.atomic_write(self.gps_file, "Latitud:9.93,Longitud: -84.08,Velocidad: 0\nFix:%d" % (ahora - 7200))
+		gps.atomic_write(gps.UNIDAD_FILE, "900\n")
+		enviados = []
+
+		def enviar(mensaje, conectar=None, importar=None):
+			enviados.append(mensaje)
+			return True
+
+		def ya_avisado(unidad, conectar=None, importar=None):
+			self.assertEqual(unidad, "900")
+			return "sin-fix"
+
+		gps.aviso_sin_fix_activo = False
+		gps.olvidar_aviso()
+		gps.atomic_write(self.gps_file, "Latitud:9.93,Longitud: -84.08,Velocidad: 0\nFix:%d" % (ahora - 7200))
+		self.assertFalse(gps.vigilar_sin_fix(ahora, enviar, ya_avisado))
+		self.assertEqual(enviados, [])
+		self.assertTrue(gps.aviso_sin_fix_pendiente())
+		gps.aviso_sin_fix_activo = False
+		os.unlink(gps.ruta_aviso())
+		gps.quitar_marca_gps()
+		self.assertFalse(gps.vigilar_sin_fix(ahora + 1, enviar, ya_avisado))
+		self.assertEqual(enviados, [])
+		gps.aviso_sin_fix_activo = False
+		try:
+			os.unlink(gps.ruta_aviso())
+		except OSError:
+			pass
+		gps.quitar_marca_gps()
+		self.assertTrue(gps.avisar_fix_recuperado(9.93, -84.08, ahora + 2, enviar, ya_avisado))
+		self.assertEqual(len(enviados), 1)
+		self.assertIn("gps con fix valido", enviados[0])
+
+	def test_un_fix_nuevo_conserva_la_marca_hasta_avisar(self):
+		ahora = int(time.time())
+		gps.atomic_write(self.gps_file, "Latitud:9.93,Longitud: -84.08,Velocidad: 0\nFix:%d\nAviso:sin-fix" % (ahora - 7200))
+		gps.aviso_sin_fix_activo = False
+		gps.write_position(9.93, -84.08, 0, 10, 0, ahora)
+		self.assertIn("Aviso:sin-fix", self.texto())
+		self.assertIn("Fix:%d" % ahora, self.texto())
+
+	def test_si_no_puede_revisar_la_base_no_inserta_otro_aviso(self):
+		ahora = 1700000000
+		gps.atomic_write(self.gps_file, "Latitud:9.93,Longitud: -84.08,Velocidad: 0\nFix:%d" % (ahora - 7200))
+		enviados = []
+
+		def enviar(mensaje, conectar=None, importar=None):
+			enviados.append(mensaje)
+			return True
+
+		def falla(unidad, conectar=None, importar=None):
+			raise RuntimeError("sin base")
+
+		self.assertFalse(gps.vigilar_sin_fix(ahora, enviar, falla))
+		self.assertEqual(enviados, [])
+
+	def test_la_consulta_del_aviso_usa_el_bus(self):
+		class Conexion:
+			def __init__(self):
+				self.sql = ""
+				self.params = None
+
+			def cursor(self):
+				return self
+
+			def execute(self, sql, params):
+				self.sql = sql
+				self.params = params
+
+			def fetchone(self):
+				return ("Bus 900: gps sin fix desde 2026-12-23 14:22. sin datos del gps",)
+
+			def close(self):
+				pass
+
+		conexion = Conexion()
+		self.assertEqual(gps.ultimo_aviso_gps("900", conectar=lambda config: conexion), "sin-fix")
+		self.assertIn("mensajes_automaticos", conexion.sql)
+		self.assertEqual(conexion.params[0], "50687465171")
+		self.assertEqual(conexion.params[2], "Bus 900: gps sin fix%")
+		self.assertEqual(conexion.params[3], "Bus 900: gps con fix valido%")
 
 	def test_no_avisa_antes_de_una_hora(self):
 		ahora = 1700000000

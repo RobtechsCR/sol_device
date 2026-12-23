@@ -523,28 +523,31 @@ def texto_sin_fix(unidad, desde, detalle):
 	return texto[:320]
 
 
-def enviar_mensaje_gps(mensaje, conectar=None, importar=None):
+def abrir_chatbot(conectar=None, importar=None):
 	importar = importar or _import_original
+	if conectar is None:
+		pymysql = importar("pymysql")
+		config = config_chatbot()
+		if not config.get("user"):
+			raise RuntimeError("Falta el usuario de MySQL en " + SOS_DB_FILE)
+		return pymysql.connect(
+			host=config["host"],
+			port=int(config["port"]),
+			user=config["user"],
+			password=config["password"],
+			database=CHATBOT_DB,
+			connect_timeout=5,
+			read_timeout=8,
+			write_timeout=8,
+			autocommit=True,
+			charset="utf8mb4",
+		)
+	return conectar({"database": CHATBOT_DB})
+
+
+def enviar_mensaje_gps(mensaje, conectar=None, importar=None):
 	try:
-		if conectar is None:
-			pymysql = importar("pymysql")
-			config = config_chatbot()
-			if not config.get("user"):
-				raise RuntimeError("Falta el usuario de MySQL en " + SOS_DB_FILE)
-			conexion = pymysql.connect(
-				host=config["host"],
-				port=int(config["port"]),
-				user=config["user"],
-				password=config["password"],
-				database=CHATBOT_DB,
-				connect_timeout=5,
-				read_timeout=8,
-				write_timeout=8,
-				autocommit=True,
-				charset="utf8mb4",
-			)
-		else:
-			conexion = conectar({"database": CHATBOT_DB})
+		conexion = abrir_chatbot(conectar, importar)
 	except Exception as error:
 		print(mensaje)
 		print(error)
@@ -598,15 +601,94 @@ def asegurar_desde(texto, ahora):
 	return nuevo
 
 
+def escapar_like(texto):
+	return str(texto).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def ultimo_aviso_gps(unidad, conectar=None, importar=None):
+	unidad = unidad or "sin unidad"
+	perdida = "Bus %s: gps sin fix" % unidad
+	recuperado = "Bus %s: gps con fix valido" % unidad
+	conexion = abrir_chatbot(conectar, importar)
+	try:
+		cursor = conexion.cursor()
+		cursor.execute(
+			"SELECT Mensaje FROM mensajes_automaticos "
+			"WHERE Destino = %s AND Sistema = %s "
+			"AND (Mensaje LIKE %s ESCAPE '\\\\' OR Mensaje LIKE %s ESCAPE '\\\\') "
+			"ORDER BY Id DESC LIMIT 1",
+			(
+				DESTINO_AVISO,
+				SISTEMA_AVISO,
+				escapar_like(perdida) + "%",
+				escapar_like(recuperado) + "%",
+			),
+		)
+		fila = cursor.fetchone()
+		cerrar = getattr(cursor, "close", None)
+		if cerrar:
+			cerrar()
+	finally:
+		try:
+			conexion.close()
+		except Exception:
+			pass
+	if not fila:
+		return None
+	mensaje = fila[0]
+	if isinstance(mensaje, bytes):
+		mensaje = mensaje.decode("utf-8", "replace")
+	mensaje = str(mensaje)
+	if mensaje.startswith(perdida):
+		return "sin-fix"
+	if mensaje.startswith(recuperado):
+		return "con-fix"
+	return None
+
+
+def marca_aviso_en_gps(texto):
+	for linea in texto.splitlines():
+		if linea.strip() == "Aviso:sin-fix":
+			return True
+	return False
+
+
 def aviso_sin_fix_pendiente():
 	global aviso_sin_fix_activo
 	if read_text(ruta_aviso()).strip() == "sin-fix":
+		aviso_sin_fix_activo = True
+		return True
+	if marca_aviso_en_gps(read_text(GPS_FILE)):
 		aviso_sin_fix_activo = True
 		return True
 	if aviso_sin_fix_activo:
 		marcar_aviso_sin_fix()
 		return True
 	return False
+
+
+def marcar_gps_sin_fix():
+	texto = read_text(GPS_FILE)
+	if not texto or marca_aviso_en_gps(texto):
+		return
+	try:
+		atomic_write(GPS_FILE, texto.rstrip() + "\nAviso:sin-fix\n")
+	except OSError as error:
+		print(error)
+
+
+def quitar_marca_gps():
+	texto = read_text(GPS_FILE)
+	if not marca_aviso_en_gps(texto):
+		return
+	lineas = [linea for linea in texto.splitlines() if linea.strip() != "Aviso:sin-fix"]
+	nuevo = "\n".join(lineas)
+	if nuevo:
+		nuevo += "\n"
+	try:
+		atomic_write(GPS_FILE, nuevo)
+	except OSError as error:
+		print(error)
 
 
 def marcar_aviso_sin_fix():
@@ -616,6 +698,7 @@ def marcar_aviso_sin_fix():
 		atomic_write(ruta_aviso(), "sin-fix\n")
 	except OSError as error:
 		print(error)
+	marcar_gps_sin_fix()
 
 
 def olvidar_aviso():
@@ -625,9 +708,10 @@ def olvidar_aviso():
 		os.unlink(ruta_aviso())
 	except OSError:
 		pass
+	quitar_marca_gps()
 
 
-def vigilar_sin_fix(ahora=None, enviar=None):
+def vigilar_sin_fix(ahora=None, enviar=None, consultar=None):
 	global proximo_intento_aviso
 	ahora = time.time() if ahora is None else ahora
 	try:
@@ -642,6 +726,17 @@ def vigilar_sin_fix(ahora=None, enviar=None):
 		if aviso_sin_fix_pendiente():
 			return False
 		if ahora < proximo_intento_aviso:
+			return False
+		consultar = consultar or ultimo_aviso_gps
+		try:
+			ultimo = consultar(leer_unidad())
+		except Exception as error:
+			print("No se pudo revisar el aviso del gps", error)
+			proximo_intento_aviso = ahora + REINTENTO_AVISO_S
+			return False
+		if ultimo == "sin-fix":
+			marcar_aviso_sin_fix()
+			proximo_intento_aviso = 0
 			return False
 		detalle = " | ".join(log_reciente[-3:]) or "sin datos del gps"
 		mensaje = texto_sin_fix(leer_unidad(), inicio, detalle)
@@ -667,11 +762,19 @@ def texto_fix_valido(unidad, cuando, latitud, longitud):
 	return texto[:320]
 
 
-def avisar_fix_recuperado(latitud, longitud, ahora=None, enviar=None):
+def avisar_fix_recuperado(latitud, longitud, ahora=None, enviar=None, consultar=None):
 	global proximo_intento_aviso
 	ahora = time.time() if ahora is None else ahora
 	if not aviso_sin_fix_pendiente():
-		return False
+		consultar = consultar or ultimo_aviso_gps
+		try:
+			ultimo = consultar(leer_unidad())
+		except Exception as error:
+			print("No se pudo revisar el aviso del gps", error)
+			return False
+		if ultimo != "sin-fix":
+			return False
+		marcar_aviso_sin_fix()
 	if ahora < proximo_intento_aviso:
 		return False
 	mensaje = texto_fix_valido(leer_unidad(), ahora, latitud, longitud)
@@ -768,7 +871,10 @@ def format_gps(latitud, longitud, velocidad, epoch=None):
 
 
 def write_position(latitud, longitud, velocidad, km_acumulado, km_minimo, epoch):
-	atomic_write(GPS_FILE, format_gps(latitud, longitud, velocidad, epoch))
+	texto = format_gps(latitud, longitud, velocidad, epoch)
+	if aviso_sin_fix_activo or marca_aviso_en_gps(read_text(GPS_FILE)):
+		texto += "\nAviso:sin-fix"
+	atomic_write(GPS_FILE, texto)
 	if float(km_acumulado) > km_minimo:
 		print("Escribe en archivo ", str(km_acumulado))
 		atomic_write(KM_FILE, str(km_acumulado))
@@ -841,6 +947,14 @@ def guardar_posicion(latitud, longitud, velocidad):
 		km_acumulado = get_km()
 	print(km_acumulado)
 	epoch = time.time()
+	previo = read_text(GPS_FILE)
+	fix_previo = extraer_epoch(previo, "Fix:")
+	desde = extraer_epoch(previo, "Desde:")
+	abierto = aviso_sin_fix_pendiente()
+	if fix_previo is not None and epoch - fix_previo >= AVISO_SIN_FIX_S:
+		abierto = True
+	if fix_previo is None and desde is not None and epoch - desde >= AVISO_SIN_FIX_S:
+		abierto = True
 	try:
 		write_position(latitud, longitud, velocidad, km_acumulado, 0, epoch)
 	except OSError as error:
@@ -849,7 +963,8 @@ def guardar_posicion(latitud, longitud, velocidad):
 	ultimo_fix_epoch = epoch
 	ultimo_fix_lat = latitud
 	ultimo_fix_lon = longitud
-	avisar_fix_recuperado(latitud, longitud, epoch)
+	if abierto:
+		avisar_fix_recuperado(latitud, longitud, epoch)
 
 
 def handle_line(gps, line):

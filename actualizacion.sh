@@ -138,6 +138,20 @@ if ! systemctl enable actualizacion.service; then
 	fallos=1
 fi
 
+proceso_anterior_al_script() {
+	local servicio="$1"
+	local script="$DESTINO/${servicio}.py"
+	local pid
+	pid="$(systemctl show -p MainPID --value "${servicio}.service" 2>/dev/null || true)"
+	if [ -z "$pid" ] || [ "$pid" = "0" ] || [ ! -d "/proc/$pid" ] || [ ! -f "$script" ]; then
+		return 1
+	fi
+	if [ "$script" -nt "/proc/$pid" ]; then
+		return 0
+	fi
+	return 1
+}
+
 for servicio in "${SERVICIOS[@]}"; do
 	if [ "$servicio" = "updater" ]; then
 		continue
@@ -152,7 +166,7 @@ for servicio in "${SERVICIOS[@]}"; do
 			cambio_unidad=1
 		fi
 	done
-	if [ "$cambio_py" -eq 0 ] && [ "$cambio_unidad" -eq 0 ]; then
+	if [ "$cambio_py" -eq 0 ] && [ "$cambio_unidad" -eq 0 ] && ! proceso_anterior_al_script "$servicio"; then
 		continue
 	fi
 	if systemctl restart "${servicio}.service"; then
